@@ -1,0 +1,472 @@
+//! Telegram Bot API 的最小客户端：只做 `sendMessage`。
+//!
+//! 几个刻意的取舍：
+//!
+//! - **不用 `parse_mode`**：微信消息内容里经常出现 `<`、`*`、`_`，HTML/Markdown
+//!   解析会失败或把内容吃掉，纯文本最稳。
+//! - **限流宁可滞后也不丢**：同一 chat 相邻两次发送至少间隔 1s，超出就 sleep，
+//!   不丢弃消息。消息密集时会滞后，这是有意选择。
+//! - **错误信息不含 token**：token 在 URL 路径里，日志/报错只保留 Telegram
+//!   返回的 description 与状态码。
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+
+use super::TelegramConfig;
+
+/// `sendMessage` 的 `text` 上限（字符数，官方文档：1-4096 characters）。
+pub const MAX_TEXT_CHARS: usize = 4096;
+
+/// 同一 chat 两次发送的最小间隔。Telegram 对单聊约 1 msg/s。
+///
+/// 这是**下限**：宁可滞后也不丢消息，超出时 sleep 等待，不丢弃。
+const MIN_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// 429 最多重试次数（每次按 Telegram 给的 retry_after 等待）。
+const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+
+/// 单次请求超时。Telegram 正常在百毫秒级返回。
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 把文本裁到 `max` 个**字符**（不是字节）。
+///
+/// 按字节切会把中文 UTF-8 序列劈开，产生乱码；这里用 `chars()` 保证边界安全。
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let keep = max.saturating_sub(1); // 留一个位置给省略号
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// `sendMessage` 返回的 Telegram 错误信息（已脱敏，不含 token）。
+#[derive(Debug)]
+pub struct SendError {
+    /// HTTP 状态码；网络层失败时为 None。
+    pub status: Option<u16>,
+    /// Telegram 的 `description`，或网络层错误文本。
+    pub description: String,
+    /// 429 时的 `parameters.retry_after`。
+    pub retry_after: Option<u64>,
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(code) => write!(f, "HTTP {}: {}", code, self.description),
+            None => write!(f, "{}", self.description),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
+pub struct TelegramClient {
+    agent: ureq::Agent,
+    /// 形如 `https://api.telegram.org/bot<token>`，不含方法名。
+    base: String,
+    chat_id: String,
+    thread_id: Option<i64>,
+    silent: bool,
+    /// 上一次成功发送的时刻，用于同 chat 限流。
+    last_send: Option<Instant>,
+    /// 两次发送的最小间隔；生产用 `MIN_INTERVAL`，测试里设 0 避免等待。
+    min_interval: Duration,
+}
+
+impl TelegramClient {
+    pub fn new(cfg: &TelegramConfig) -> Result<Self> {
+        cfg.validate()?;
+
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            // 4xx/5xx 也要读 body：Telegram 的错误描述（含 retry_after）在 JSON 里
+            .http_status_as_error(false)
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .build()
+            .into();
+
+        let base = format!(
+            "{}/bot{}",
+            cfg.api_base(),
+            cfg.bot_token.trim()
+        );
+
+        Ok(Self {
+            agent,
+            base,
+            chat_id: cfg.chat_id.trim().to_string(),
+            thread_id: cfg.thread_id(),
+            silent: cfg.disable_notification,
+            last_send: None,
+            min_interval: MIN_INTERVAL,
+        })
+    }
+
+    /// 发送一条文本；超长自动截断，429 按 `retry_after` 等待后重试。
+    pub fn send_text(&mut self, text: &str) -> Result<(), SendError> {
+        let text = truncate_chars(text, MAX_TEXT_CHARS);
+        self.throttle();
+
+        let mut attempt = 0u32;
+        loop {
+            let result = self.post_send_message(&text);
+
+            match result {
+                Ok(()) => {
+                    self.last_send = Some(Instant::now());
+                    return Ok(());
+                }
+                Err(err) => {
+                    // 429：按 Telegram 指定的秒数等待后重试
+                    if let (Some(429), Some(secs)) = (err.status, err.retry_after) {
+                        if attempt < MAX_RATE_LIMIT_RETRIES {
+                            attempt += 1;
+                            eprintln!(
+                                "[telegram] 触发限流，等待 {}s 后重试（第 {}/{} 次）",
+                                secs, attempt, MAX_RATE_LIMIT_RETRIES
+                            );
+                            std::thread::sleep(Duration::from_secs(secs));
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// 仅测试用：把限流间隔设为 0，避免测试等 1 秒。
+    #[cfg(test)]
+    pub fn set_min_interval_for_test(&mut self, d: Duration) {
+        self.min_interval = d;
+    }
+
+    /// 保证同一 chat 的发送间隔不小于 `MIN_INTERVAL`。
+    fn throttle(&mut self) {
+        if let Some(last) = self.last_send {
+            let elapsed = last.elapsed();
+            if elapsed < self.min_interval {
+                std::thread::sleep(self.min_interval - elapsed);
+            }
+        }
+    }
+
+    fn post_send_message(&self, text: &str) -> Result<(), SendError> {
+        let url = format!("{}/sendMessage", self.base);
+
+        let mut body = json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            // 不设 parse_mode：内容里的 < * _ 会被当成标记而解析失败
+            "link_preview_options": { "is_disabled": true },
+        });
+        if let Some(thread) = self.thread_id {
+            body["message_thread_id"] = json!(thread);
+        }
+        if self.silent {
+            body["disable_notification"] = json!(true);
+        }
+
+        let resp = self
+            .agent
+            .post(&url)
+            .send_json(&body)
+            .map_err(|e| SendError {
+                // ureq 的错误文本不含 URL（实测 DNS/连接/状态码三类都不含 token）
+                status: None,
+                description: format!("请求失败: {e}"),
+                retry_after: None,
+            })?;
+
+        let status = resp.status().as_u16();
+        let parsed: Value = resp.into_body().read_json().unwrap_or(Value::Null);
+
+        let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok && (200..300).contains(&status) {
+            return Ok(());
+        }
+
+        let description = parsed
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Telegram 未返回 description")
+            .to_string();
+        let retry_after = parsed
+            .get("parameters")
+            .and_then(|p| p.get("retry_after"))
+            .and_then(|v| v.as_u64());
+
+        Err(SendError {
+            status: Some(status),
+            description,
+            retry_after,
+        })
+    }
+}
+
+impl super::MessageSender for TelegramClient {
+    fn send_text(&mut self, text: &str) -> Result<(), SendError> {
+        TelegramClient::send_text(self, text)
+    }
+}
+
+/// 构造客户端；配置缺失时返回 `Ok(None)`（不转发），配置有误时返回错误。
+pub fn client_from_config(cfg: &TelegramConfig) -> Result<TelegramClient> {
+    TelegramClient::new(cfg).context("Telegram 配置无效")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── 截断 ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn short_text_is_unchanged() {
+        assert_eq!(truncate_chars("hello", 4096), "hello");
+    }
+
+    #[test]
+    fn text_at_limit_is_unchanged() {
+        let s = "a".repeat(MAX_TEXT_CHARS);
+        assert_eq!(truncate_chars(&s, MAX_TEXT_CHARS), s);
+    }
+
+    #[test]
+    fn long_text_is_truncated_to_limit() {
+        let s = "a".repeat(MAX_TEXT_CHARS + 100);
+        let out = truncate_chars(&s, MAX_TEXT_CHARS);
+        assert_eq!(out.chars().count(), MAX_TEXT_CHARS);
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn truncation_does_not_split_utf8() {
+        // 中文每字 3 字节；按字节切会产生无效 UTF-8，按字符切不会
+        let s = "中".repeat(5000);
+        let out = truncate_chars(&s, MAX_TEXT_CHARS);
+        assert_eq!(out.chars().count(), MAX_TEXT_CHARS);
+        assert!(out.chars().all(|c| c == '中' || c == '…'));
+        // 关键：结果是合法 UTF-8 且能正常取字符
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn truncation_handles_emoji() {
+        let s = "😀".repeat(5000);
+        let out = truncate_chars(&s, MAX_TEXT_CHARS);
+        assert_eq!(out.chars().count(), MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn truncate_to_one_char_keeps_only_ellipsis() {
+        let out = truncate_chars("abcdef", 1);
+        assert_eq!(out, "…");
+    }
+
+    // ── URL 构造（不含 token 泄露）────────────────────────────────────────
+
+    #[test]
+    fn client_builds_url_with_token_in_path() {
+        let cfg = TelegramConfig {
+            bot_token: "123:SECRET".into(),
+            chat_id: "-100".into(),
+            chat_whitelist: vec![],
+            api_base: Some("https://example.test/".into()),
+            message_thread_id: None,
+            disable_notification: false,
+        };
+        let c = TelegramClient::new(&cfg).unwrap();
+        // 基地址去掉了尾部斜杠，token 在路径里
+        assert_eq!(c.base, "https://example.test/bot123:SECRET");
+    }
+
+    #[test]
+    fn client_rejects_invalid_config() {
+        let cfg = TelegramConfig {
+            bot_token: "".into(),
+            chat_id: "-100".into(),
+            chat_whitelist: vec![],
+            api_base: None,
+            message_thread_id: None,
+            disable_notification: false,
+        };
+        assert!(TelegramClient::new(&cfg).is_err());
+    }
+
+    #[test]
+    fn thread_id_zero_means_unset() {
+        let cfg = TelegramConfig {
+            bot_token: "1:a".into(),
+            chat_id: "2".into(),
+            chat_whitelist: vec![],
+            api_base: None,
+            message_thread_id: Some(0),
+            disable_notification: false,
+        };
+        let c = TelegramClient::new(&cfg).unwrap();
+        assert_eq!(c.thread_id, None);
+    }
+
+    // ── HTTP mock：真实发一次请求，校验 URL / body / 错误处理 ─────────────
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    /// 起一个只处理一次请求的 mock server，返回 (api_base, 收到的请求文本)。
+    fn mock_server(status_line: &'static str, body: &'static str) -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let req = read_full_request(&mut sock);
+                let _ = tx.send(req);
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), rx)
+    }
+
+    /// 读完一个完整的 HTTP 请求（头 + 按 Content-Length 的 body）。
+    ///
+    /// 不能只 `read` 一次：请求头和 body 可能分在不同 TCP 段里到达，
+    /// 单次读取会让断言随调度时机偶发失败。
+    fn read_full_request(sock: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match sock.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = find_headers_end(&buf) {
+                        let headers = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let want: usize = headers
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= end + want {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    fn find_headers_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    }
+
+    fn test_client(api_base: &str) -> TelegramClient {
+        let cfg = TelegramConfig {
+            bot_token: "123:SECRET".into(),
+            chat_id: "-100".into(),
+            chat_whitelist: vec![],
+            api_base: Some(api_base.to_string()),
+            message_thread_id: None,
+            disable_notification: false,
+        };
+        let mut c = TelegramClient::new(&cfg).unwrap();
+        c.min_interval = Duration::ZERO; // 测试里不等 1s
+        c
+    }
+
+    #[test]
+    fn send_text_posts_to_correct_path_with_chat_and_text() {
+        let (base, rx) = mock_server("200 OK", r#"{"ok":true,"result":{}}"#);
+        let mut c = test_client(&base);
+        c.send_text("你好").unwrap();
+
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(req.starts_with("POST /bot123:SECRET/sendMessage"), "got: {req}");
+        assert!(req.contains("application/json"));
+        assert!(req.contains("-100"), "应带 chat_id; got: {req}");
+        assert!(req.contains("你好"), "应带消息正文");
+        // 不设 parse_mode：内容里的标记字符才不会被解析
+        assert!(!req.contains("parse_mode"));
+    }
+
+    #[test]
+    fn send_text_reports_telegram_description_on_ok_false() {
+        let (base, _rx) = mock_server(
+            "400 Bad Request",
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+        );
+        let mut c = test_client(&base);
+        let err = c.send_text("x").unwrap_err();
+
+        assert_eq!(err.status, Some(400));
+        assert!(err.description.contains("chat not found"));
+        // 错误文本里不能出现 token
+        assert!(!err.to_string().contains("SECRET"));
+    }
+
+    #[test]
+    fn send_text_retries_after_rate_limit_then_succeeds() {
+        // 第一次 429 + retry_after=0（测试里不真等），第二次 200
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        std::thread::spawn(move || {
+            for body in [
+                r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 0","parameters":{"retry_after":0}}"#,
+                r#"{"ok":true,"result":{}}"#,
+            ] {
+                let Ok((mut sock, _)) = listener.accept() else { return };
+                let _ = read_full_request(&mut sock);
+                let status = if body.contains("429") { "429 Too Many Requests" } else { "200 OK" };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut c = test_client(&format!("http://127.0.0.1:{port}"));
+        assert!(c.send_text("x").is_ok(), "429 后应按 retry_after 重试并成功");
+    }
+
+    #[test]
+    fn send_text_surfaces_connection_failure_without_token() {
+        // 端口 1 基本必然拒绝连接
+        let mut c = test_client("http://127.0.0.1:1");
+        let err = c.send_text("x").unwrap_err();
+        assert!(err.status.is_none(), "网络层失败不应有 HTTP 状态码");
+        assert!(!err.to_string().contains("SECRET"), "错误信息不能泄露 token");
+    }
+
+    #[test]
+    fn send_text_truncates_long_body_before_sending() {
+        let (base, rx) = mock_server("200 OK", r#"{"ok":true,"result":{}}"#);
+        let mut c = test_client(&base);
+        let long = "中".repeat(MAX_TEXT_CHARS + 500);
+        c.send_text(&long).unwrap();
+
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 请求体里的正文已被裁到上限（JSON 转义后中文仍是原文）
+        let sent_chars = req.matches('中').count();
+        assert!(
+            sent_chars <= MAX_TEXT_CHARS,
+            "应截断到 {MAX_TEXT_CHARS} 字符以内，实际 {sent_chars}"
+        );
+    }
+}

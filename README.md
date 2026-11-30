@@ -214,6 +214,7 @@ wx history "AI群" --since 2026-04-01 --until 2026-04-15
 wx search "关键词"                               # 全库搜索
 wx search "关键词" -n 500                        # 放宽搜索结果条数
 wx search "会议" --in "工作群" --since 2026-01-01
+wx watch                                         # 实时监听新消息（可选转发 Telegram）
 ```
 
 `history` / `search` / `export` 都支持 `-n` / `--limit` 指定条数。默认值只是为了避免一次性输出过多消息，不是硬上限。
@@ -247,6 +248,59 @@ wx search "会议" --in "工作群" --since 2026-01-01
 ```
 
 `--type link` / `--type file` 会包含微信 appmsg 里的链接、文件、合并聊天记录和引用消息等变体；搜索时也会匹配解压后可见的引用原文。
+
+### 实时监听与转发（watch）
+
+```bash
+wx watch                          # 轮询新消息并打印，Ctrl+C 退出
+wx watch --interval 3000 -n 100   # 放慢轮询 / 每轮多取一些
+wx watch --json                   # 输出 JSON，便于管道处理
+```
+
+`wx watch` 只在 `session.db`（含 `-wal` / `-shm`）的 mtime 变化时才去查询，空闲时几乎不耗资源。
+
+#### 转发到 Telegram Bot
+
+在 `config.json` 里加 `telegram` 段即可开启转发；不加则 `wx watch` 行为与原来完全一致。
+
+```json
+{
+  "telegram": {
+    "bot_token": "123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "chat_id": "-1001234567890",
+    "chat_whitelist": ["wxid_example", "家人群"],
+    "disable_notification": false
+  }
+}
+```
+
+| 字段 | 必填 | 说明 |
+|------|------|------|
+| `bot_token` | 是 | [@BotFather](https://t.me/BotFather) 给的 token。**等同凭据，不要提交到仓库** |
+| `chat_id` | 是 | 目标会话 id（群/频道通常是负数）或 `@channelusername` |
+| `chat_whitelist` | 否 | 只转发这些会话。**为空或省略时转发全部** |
+| `api_base` | 否 | 自建 Bot API server 地址，默认 `https://api.telegram.org` |
+| `message_thread_id` | 否 | 论坛话题 id |
+| `disable_notification` | 否 | 静默发送 |
+
+白名单每一项按 **username（如 `wxid_xxx` / `xxx@chatroom`）或显示名** 做**精确**匹配，大小写不敏感。不写白名单就全部转发。
+
+刻意**不做模糊匹配**：若写个 `"群"` 就能子串命中 `"家人群"`，会把无关会话静默转发出去。所以宁可少匹配，也不多匹配——拼错一个字就等不到消息，这是有意的取舍。
+
+转发格式：
+
+```text
+2026-11-30 12:30 [家人群] 张三: 你好
+2026-11-30 12:31 [张三] 好的
+```
+
+图片 / 语音 / 视频按占位符转发（`[图片]`、`[语音]`、`[视频]`），不传输附件本体。
+
+**投递语义是「至少一次」**：先发送、后提交读取位置，发送失败的会话保留旧位置并在下一轮重试。网络抖动可能造成重复，程序用 `(会话, local_id)` 去重；这是刻意选择——重复远好于丢消息。
+
+**限流宁可滞后也不丢**：同一目标会话的相邻两条至少间隔 1 秒，超出就等待。消息密集时会滞后，这是有意行为。触发 Telegram 429 时会按返回的 `retry_after` 等待后重试。
+
+> **隐私提示**：开启转发意味着你的微信消息会被发送到 Telegram 的服务器。请自行评估风险，并把 `bot_token` 当作密码保管（`config.json` 已在 `.gitignore` 中）。
 
 ### 朋友圈（SNS）
 

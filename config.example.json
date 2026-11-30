@@ -2,5 +2,12 @@
     "db_dir": "D:\\xwechat_files\\your_wxid\\db_storage",
     "keys_file": "all_keys.json",
     "decrypted_dir": "decrypted",
-    "wechat_process": "Weixin.exe"
+    "wechat_process": "Weixin.exe",
+
+    "telegram": {
+        "bot_token": "123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "chat_id": "-1001234567890",
+        "chat_whitelist": ["wxid_example", "家人群"],
+        "disable_notification": false
+    }
 }

@@ -32,6 +32,15 @@ pub struct Config {
     pub decrypted_dir: PathBuf,
     #[serde(default)]
     pub wechat_process: String,
+    /// `wx watch` 转发到 Telegram 的配置；整段缺失时不转发。
+    #[serde(default)]
+    pub telegram: Option<crate::telegram::TelegramConfig>,
+    /// `telegram` 段存在但解析失败时的原因。
+    ///
+    /// 不在这里直接报错：`sessions` / `history` 等命令与转发无关，不该因为
+    /// 写错 Telegram 配置就整个不可用。由 `wx watch` 决定是否硬失败。
+    #[serde(skip)]
+    pub telegram_error: Option<String>,
 }
 
 /// 从当前工作目录 / <exe_dir> / $HOME/.wx-cli 加载配置
@@ -82,11 +91,27 @@ pub fn load_config() -> Result<Config> {
         .unwrap_or(default_wechat_process())
         .to_string();
 
+    // telegram 段：缺失 = 不转发；存在但字段有误 = 记下原因，交给 watch 决定
+    let (telegram, telegram_error) = match raw.get("telegram") {
+        None | Some(serde_json::Value::Null) => (None, None),
+        Some(value) => match serde_json::from_value::<crate::telegram::TelegramConfig>(
+            value.clone(),
+        ) {
+            Ok(cfg) => match cfg.validate() {
+                Ok(()) => (Some(cfg), None),
+                Err(e) => (None, Some(e.to_string())),
+            },
+            Err(e) => (None, Some(format!("telegram 配置格式错误: {e}"))),
+        },
+    };
+
     Ok(Config {
         db_dir,
         keys_file,
         decrypted_dir,
         wechat_process,
+        telegram,
+        telegram_error,
     })
 }
 

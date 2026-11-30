@@ -3773,6 +3773,9 @@ pub async fn q_new_messages(
                         "sender": sender,
                         "content": text,
                         "type": fmt_type(local_type),
+                        // 供 `wx watch` 的 Telegram 转发去重：重试会产生重复投递，
+                        // 而 (chat, timestamp, content) 无法区分同一秒内的两条相同消息。
+                        "local_id": local_id,
                     });
                     attach_type_fields(&mut msg, local_type, &content);
                     add_sender_identity(&mut msg, is_group, &sender_username, &names_map, &group_nicknames2);
