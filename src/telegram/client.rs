@@ -19,6 +19,25 @@ use super::TelegramConfig;
 /// `sendMessage` 的 `text` 上限（字符数，官方文档：1-4096 characters）。
 pub const MAX_TEXT_CHARS: usize = 4096;
 
+/// `sendPhoto` 的图片大小上限（官方文档：at most 10 MB）。
+pub const MAX_PHOTO_BYTES: usize = 10 * 1024 * 1024;
+
+/// `sendPhoto` 的 `caption` 上限（官方文档：0-1024 characters）。
+pub const MAX_CAPTION_CHARS: usize = 1024;
+
+/// 按文件名后缀猜 MIME，供 multipart 上传使用。
+///
+/// 猜错不影响 Telegram 收图（它按内容判断），只是让请求头更准确。
+fn mime_for_filename(name: &str) -> &'static str {
+    match name.rsplit('.').next().map(|s| s.to_ascii_lowercase()) {
+        Some(ext) if ext == "png" => "image/png",
+        Some(ext) if ext == "gif" => "image/gif",
+        Some(ext) if ext == "webp" => "image/webp",
+        Some(ext) if ext == "bmp" => "image/bmp",
+        _ => "image/jpeg",
+    }
+}
+
 /// 同一 chat 两次发送的最小间隔。Telegram 对单聊约 1 msg/s。
 ///
 /// 这是**下限**：宁可滞后也不丢消息，超出时 sleep 等待，不丢弃。
@@ -110,18 +129,51 @@ impl TelegramClient {
     pub fn send_text(&mut self, text: &str) -> Result<(), SendError> {
         let text = truncate_chars(text, MAX_TEXT_CHARS);
         self.throttle();
+        self.with_rate_limit_retry(|c| c.post_send_message(&text))
+    }
 
+    /// 上传一张图片（`sendPhoto`），`caption` 可选。
+    ///
+    /// 调用方负责拿到图片字节；本函数只管上传与错误处理。Telegram 对
+    /// `sendPhoto` 的限制是 10MB，超限会在本地直接拒绝，避免白传一次。
+    pub fn send_photo(&mut self, data: &[u8], filename: &str, caption: Option<&str>) -> Result<(), SendError> {
+        if data.is_empty() {
+            return Err(SendError {
+                status: None,
+                description: "图片数据为空".into(),
+                retry_after: None,
+            });
+        }
+        if data.len() > MAX_PHOTO_BYTES {
+            return Err(SendError {
+                status: None,
+                description: format!(
+                    "图片 {} 字节超过 sendPhoto 上限 {} 字节",
+                    data.len(),
+                    MAX_PHOTO_BYTES
+                ),
+                retry_after: None,
+            });
+        }
+
+        let caption = caption.map(|c| truncate_chars(c, MAX_CAPTION_CHARS));
+        self.throttle();
+        self.with_rate_limit_retry(|c| c.post_send_photo(data, filename, caption.as_deref()))
+    }
+
+    /// 429 时按服务端给的 `retry_after` 等待重试，其余错误直接返回。
+    fn with_rate_limit_retry<F>(&mut self, mut post: F) -> Result<(), SendError>
+    where
+        F: FnMut(&Self) -> Result<(), SendError>,
+    {
         let mut attempt = 0u32;
         loop {
-            let result = self.post_send_message(&text);
-
-            match result {
+            match post(self) {
                 Ok(()) => {
                     self.last_send = Some(Instant::now());
                     return Ok(());
                 }
                 Err(err) => {
-                    // 429：按 Telegram 指定的秒数等待后重试
                     if let (Some(429), Some(secs)) = (err.status, err.retry_after) {
                         if attempt < MAX_RATE_LIMIT_RETRIES {
                             attempt += 1;
@@ -182,6 +234,52 @@ impl TelegramClient {
                 retry_after: None,
             })?;
 
+        self.interpret_response(resp)
+    }
+
+    fn post_send_photo(
+        &self,
+        data: &[u8],
+        filename: &str,
+        caption: Option<&str>,
+    ) -> Result<(), SendError> {
+        use ureq::unversioned::multipart::{Form, Part};
+
+        let url = format!("{}/sendPhoto", self.base);
+
+        // Form/Part 借用外部数据，所以字段都先算成局部变量，生命周期要盖住 send()
+        let chat_id = self.chat_id.as_str();
+        let thread = self.thread_id.map(|t| t.to_string());
+        let silent = if self.silent { "true" } else { "false" };
+
+        let mut form = Form::new().text("chat_id", chat_id);
+        if let Some(t) = thread.as_deref() {
+            form = form.text("message_thread_id", t);
+        }
+        if self.silent {
+            form = form.text("disable_notification", silent);
+        }
+        if let Some(c) = caption.filter(|c| !c.is_empty()) {
+            form = form.text("caption", c);
+        }
+
+        let part = Part::bytes(data)
+            .file_name(filename)
+            .mime_str(mime_for_filename(filename))
+            .unwrap_or_else(|_| Part::bytes(data).file_name(filename));
+        form = form.part("photo", part);
+
+        let resp = self.agent.post(&url).send(form).map_err(|e| SendError {
+            status: None,
+            description: format!("上传失败: {e}"),
+            retry_after: None,
+        })?;
+
+        self.interpret_response(resp)
+    }
+
+    /// 统一解析 Bot API 响应：`ok:true` 即成功，否则提取 description 与 retry_after。
+    fn interpret_response(&self, resp: ureq::http::Response<ureq::Body>) -> Result<(), SendError> {
         let status = resp.status().as_u16();
         let parsed: Value = resp.into_body().read_json().unwrap_or(Value::Null);
 
@@ -211,6 +309,15 @@ impl TelegramClient {
 impl super::MessageSender for TelegramClient {
     fn send_text(&mut self, text: &str) -> Result<(), SendError> {
         TelegramClient::send_text(self, text)
+    }
+
+    fn send_photo(
+        &mut self,
+        data: &[u8],
+        filename: &str,
+        caption: Option<&str>,
+    ) -> Result<(), SendError> {
+        TelegramClient::send_photo(self, data, filename, caption)
     }
 }
 

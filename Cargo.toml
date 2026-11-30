@@ -40,7 +40,7 @@ zstd = "0.13"
 
 # HTTP（wx watch 转发到 Telegram Bot）
 # 关掉默认的 gzip：Telegram 的 JSON 响应很小，省掉 flate2/zlib-rs 整条链。
-ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "json", "multipart"] }
 
 # 错误处理
 anyhow = "1"

@@ -106,6 +106,32 @@ impl TelegramConfig {
 /// （见 `cli::watch::tests` 里的 `FakeSender`）。
 pub trait MessageSender {
     fn send_text(&mut self, text: &str) -> Result<(), client::SendError>;
+
+    /// 上传一张图片。默认实现返回"不支持"，让上层降级为文本。
+    fn send_photo(
+        &mut self,
+        _data: &[u8],
+        _filename: &str,
+        _caption: Option<&str>,
+    ) -> Result<(), client::SendError> {
+        Err(client::SendError {
+            status: None,
+            description: "该 sender 不支持图片".into(),
+            retry_after: None,
+        })
+    }
+}
+
+/// 这条消息是否图片消息（用于决定走 `sendPhoto` 还是 `sendMessage`）。
+///
+/// 依据 `type_code`（低 32 位 local_type）：3 = 图片。缺字段时按非图片处理。
+pub fn is_image_message(msg: &serde_json::Value) -> bool {
+    msg.get("type_code").and_then(|v| v.as_i64()) == Some(3)
+}
+
+/// 图片消息的 `local_id`（`[图片] local_id=N` 与 `AttachmentId` 都用它）。
+pub fn message_local_id(msg: &serde_json::Value) -> Option<i64> {
+    msg.get("local_id").and_then(|v| v.as_i64())
 }
 
 /// 把一条 `new_messages` 消息渲染成 Telegram 文本。

@@ -87,14 +87,23 @@ struct ForwardOutcome {
     failed: HashSet<String>,
 }
 
+/// 图片字节的来源。由调用方提供（生产环境走 daemon 的 `Extract`）。
+///
+/// 抽成闭包是为了让转发逻辑能在测试里喂假图片，不必真的解密 `.dat`。
+type ImageLoader<'a> = dyn FnMut(&serde_json::Value) -> Option<(Vec<u8>, String)> + 'a;
+
 /// 把本轮消息按白名单转发到 Telegram。
 ///
 /// 返回 `None` 表示没有启用转发（此时调用方走原来的「无条件推进 state」逻辑）。
+///
+/// 图片消息优先走 `sendPhoto`；取不到图片或上传失败时**降级为文本**，
+/// 不会因此判定整条消息失败——用户至少能看到占位信息。
 fn forward_messages(
     sender: &mut impl MessageSender,
     cfg: &TelegramConfig,
     messages: &[serde_json::Value],
     seen: &mut HashSet<(String, i64)>,
+    mut load_image: Option<&mut ImageLoader<'_>>,
 ) -> Option<ForwardOutcome> {
     let mut outcome = ForwardOutcome::default();
 
@@ -116,8 +125,9 @@ fn forward_messages(
             }
         }
 
-        let text = crate::telegram::format_message(msg);
-        match sender.send_text(&text) {
+        let result = send_one(sender, msg, load_image.as_deref_mut());
+
+        match result {
             Ok(()) => {
                 outcome.committed.insert(username.to_string());
             }
@@ -133,6 +143,37 @@ fn forward_messages(
     }
 
     Some(outcome)
+}
+
+/// 发送单条消息：图片走 `sendPhoto` 并在失败时降级为文本，其余走 `sendMessage`。
+fn send_one(
+    sender: &mut impl MessageSender,
+    msg: &serde_json::Value,
+    load_image: Option<&mut ImageLoader<'_>>,
+) -> Result<(), crate::telegram::client::SendError> {
+    let caption = crate::telegram::format_message(msg);
+
+    if crate::telegram::is_image_message(msg) {
+        if let Some(loader) = load_image {
+            match loader(msg) {
+                Some((data, filename)) => {
+                    match sender.send_photo(&data, &filename, Some(&caption)) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            // 图片发不出去就降级为文本：用户至少能看到"[图片]"占位
+                            eprintln!("[telegram] 图片发送失败，降级为文本: {e}");
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("[telegram] 取不到图片数据，降级为文本");
+                }
+            }
+        }
+        // 没有 loader（未接入图片提取）或取图/上传失败 → 落到文本
+    }
+
+    sender.send_text(&caption)
 }
 
 /// 根据转发结果算出要落盘的 state。
@@ -159,6 +200,88 @@ fn commit_state(
         }
     }
     merged
+}
+
+/// 从 daemon 取一张图片的字节。
+///
+/// 走的是现成的 `Extract` 链路：`attachment_id` → `message_resource.db` →
+/// 本地 `.dat` → decoder。daemon 把解码结果写到一个临时文件，我们再读回来，
+/// 因为 IPC 只传路径不传二进制。
+///
+/// 返回 `(图片字节, 文件名)`；任何一步失败都返回 `None`，由调用方降级为文本。
+fn load_image_via_daemon(msg: &serde_json::Value) -> Option<(Vec<u8>, String)> {
+    use crate::attachment::{AttachmentId, AttachmentKind};
+
+    let username = msg.get("username").and_then(|v| v.as_str())?;
+    let local_id = crate::telegram::message_local_id(msg)?;
+    let create_time = msg.get("timestamp").and_then(|v| v.as_i64())?;
+
+    let id = AttachmentId {
+        v: 1,
+        chat: username.to_string(),
+        local_id,
+        create_time,
+        kind: AttachmentKind::Image,
+        db: None,
+    };
+    let id_str = match id.encode() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[telegram] 构造 attachment_id 失败: {e}");
+            return None;
+        }
+    };
+
+    // 用固定临时文件：daemon 直接写盘，我们读完即删
+    let tmp = std::env::temp_dir().join(format!(
+        "wx-tg-{}-{}.img",
+        std::process::id(),
+        local_id
+    ));
+    let out = tmp.to_string_lossy().to_string();
+
+    let resp = match transport::send(Request::Extract {
+        attachment_id: id_str,
+        output: out.clone(),
+        overwrite: true,
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[telegram] 请求提取图片失败: {e}");
+            return None;
+        }
+    };
+
+    if !resp.ok {
+        eprintln!(
+            "[telegram] 提取图片失败: {}",
+            resp.error.unwrap_or_default()
+        );
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+
+    let data = match std::fs::read(&tmp) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[telegram] 读取解码后的图片失败: {e}");
+            return None;
+        }
+    };
+    let _ = std::fs::remove_file(&tmp);
+
+    if data.is_empty() {
+        eprintln!("[telegram] 解码后的图片为空");
+        return None;
+    }
+
+    // 扩展名来自 decoder 探测出的真实格式（jpg/png/gif/webp…）
+    let format = resp
+        .data
+        .get("format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("jpg");
+    Some((data, format!("photo.{format}")))
 }
 
 pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()> {
@@ -258,7 +381,8 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
         // ── 转发（先发后提交）───────────────────────────────────────────
         let outcome = match (&mut forwarder, new_state.as_ref()) {
             (Some((client, tg)), _) if n > 0 => {
-                forward_messages(client, tg, &msg_arr, &mut seen)
+                let mut loader = load_image_via_daemon;
+                forward_messages(client, tg, &msg_arr, &mut seen, Some(&mut loader))
             }
             _ => None,
         };
@@ -397,6 +521,9 @@ mod tests {
     struct FakeSender {
         sent: Vec<String>,
         fail_for: Vec<String>,
+        /// 收到的图片：(字节数, 文件名, caption)
+        photos: Vec<(usize, String, String)>,
+        fail_photo: bool,
     }
 
     impl FakeSender {
@@ -404,12 +531,24 @@ mod tests {
             Self {
                 sent: Vec::new(),
                 fail_for: Vec::new(),
+                photos: Vec::new(),
+                fail_photo: false,
             }
         }
         fn failing_on(substr: &str) -> Self {
             Self {
                 sent: Vec::new(),
                 fail_for: vec![substr.to_string()],
+                photos: Vec::new(),
+                fail_photo: false,
+            }
+        }
+        fn failing_photo() -> Self {
+            Self {
+                sent: Vec::new(),
+                fail_for: Vec::new(),
+                photos: Vec::new(),
+                fail_photo: true,
             }
         }
     }
@@ -424,6 +563,27 @@ mod tests {
                 });
             }
             self.sent.push(text.to_string());
+            Ok(())
+        }
+
+        fn send_photo(
+            &mut self,
+            data: &[u8],
+            filename: &str,
+            caption: Option<&str>,
+        ) -> Result<(), SendError> {
+            if self.fail_photo {
+                return Err(SendError {
+                    status: Some(400),
+                    description: "photo rejected".into(),
+                    retry_after: None,
+                });
+            }
+            self.photos.push((
+                data.len(),
+                filename.to_string(),
+                caption.unwrap_or("").to_string(),
+            ));
             Ok(())
         }
     }
@@ -457,7 +617,7 @@ mod tests {
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None).unwrap();
 
         assert_eq!(sender.sent.len(), 2);
         assert!(out.committed.contains("wxid_a"));
@@ -472,7 +632,7 @@ mod tests {
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None).unwrap();
 
         assert_eq!(sender.sent.len(), 1);
         assert!(sender.sent[0].contains("yes"));
@@ -487,7 +647,7 @@ mod tests {
         let mut sender = FakeSender::failing_on("will-fail");
         let mut seen = HashSet::new();
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None).unwrap();
 
         assert!(out.failed.contains("wxid_a"));
         assert!(!out.committed.contains("wxid_a"));
@@ -507,7 +667,7 @@ mod tests {
             chat_msg("wxid_a", 2, "will-fail"),
         ];
         let mut s1 = FakeSender::failing_on("will-fail");
-        let out1 = forward_messages(&mut s1, &cfg, &round1, &mut seen).unwrap();
+        let out1 = forward_messages(&mut s1, &cfg, &round1, &mut seen, None).unwrap();
         assert_eq!(s1.sent.len(), 1);
         assert!(out1.failed.contains("wxid_a"));
 
@@ -516,7 +676,7 @@ mod tests {
             chat_msg("wxid_a", 1, "first"),
             chat_msg("wxid_a", 2, "will-fail"),
         ];
-        let out2 = forward_messages(&mut sender, &cfg, &round2, &mut seen).unwrap();
+        let out2 = forward_messages(&mut sender, &cfg, &round2, &mut seen, None).unwrap();
 
         // 第一条不该重发（去重生效），第二条重发成功
         assert_eq!(sender.sent.len(), 1, "已成功投递的消息不应重复发送");
@@ -530,7 +690,7 @@ mod tests {
         let cfg = tg(&[]);
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
-        let out = forward_messages(&mut sender, &cfg, &[], &mut seen).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &[], &mut seen, None).unwrap();
         assert!(out.committed.is_empty());
         assert!(out.failed.is_empty());
     }
@@ -621,7 +781,7 @@ mod tests {
                    "time":"2026-11-30 12:32","sender":"","content":"私聊也不该转发"}),
         ];
         let mut seen = HashSet::new();
-        let out = forward_messages(&mut client, &cfg, &msgs, &mut seen).unwrap();
+        let out = forward_messages(&mut client, &cfg, &msgs, &mut seen, None).unwrap();
 
         // 白名单命中 1 条；另两个会话未命中但 state 要推进
         assert_eq!(out.failed.len(), 0);
@@ -656,9 +816,338 @@ mod tests {
                    "time":"t2","sender":"","content":"二"}),
         ];
         let mut seen = HashSet::new();
-        forward_messages(&mut client, &cfg, &msgs, &mut seen).unwrap();
+        forward_messages(&mut client, &cfg, &msgs, &mut seen, None).unwrap();
 
         let got = log.lock().unwrap().clone();
         assert_eq!(got.len(), 2, "白名单为空应全部转发");
+    }
+
+    // ── 图片消息 ─────────────────────────────────────────────────────────
+
+    fn image_msg(username: &str, local_id: i64) -> serde_json::Value {
+        json!({
+            "username": username,
+            "chat": username,
+            "local_id": local_id,
+            "timestamp": 1_765_000_000,
+            "time": "2026-11-30 12:00",
+            "sender": "",
+            "content": format!("[图片] local_id={local_id}"),
+            "type_code": 3,
+        })
+    }
+
+    /// 假图片加载器：返回固定字节。
+    fn fake_loader(_msg: &serde_json::Value) -> Option<(Vec<u8>, String)> {
+        Some((vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3], "photo.jpg".into()))
+    }
+
+    /// 取图失败的加载器。
+    fn failing_loader(_msg: &serde_json::Value) -> Option<(Vec<u8>, String)> {
+        None
+    }
+
+    #[test]
+    fn image_message_uses_send_photo_not_text() {
+        let cfg = tg(&[]);
+        let msgs = vec![image_msg("wxid_a", 7)];
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+        let mut loader = fake_loader;
+
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+
+        assert_eq!(sender.photos.len(), 1, "图片应走 sendPhoto");
+        assert!(sender.sent.is_empty(), "不应再发一条文本");
+        assert_eq!(sender.photos[0].0, 7, "应带图片字节");
+        assert_eq!(sender.photos[0].1, "photo.jpg");
+        assert!(out.committed.contains("wxid_a"));
+        assert!(out.failed.is_empty());
+    }
+
+    #[test]
+    fn image_caption_carries_chat_and_time() {
+        let cfg = tg(&[]);
+        let msgs = vec![image_msg("wxid_a", 7)];
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+        let mut loader = fake_loader;
+
+        forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+
+        let caption = &sender.photos[0].2;
+        assert!(caption.contains("[wxid_a]"), "caption 应带会话: {caption}");
+        assert!(caption.contains("2026-11-30"), "caption 应带时间: {caption}");
+    }
+
+    #[test]
+    fn photo_failure_falls_back_to_text() {
+        // 关键需求：图片发不出去就降级为文本，而不是整条失败
+        let cfg = tg(&[]);
+        let msgs = vec![image_msg("wxid_a", 7)];
+        let mut sender = FakeSender::failing_photo();
+        let mut seen = HashSet::new();
+        let mut loader = fake_loader;
+
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+
+        assert!(sender.photos.is_empty());
+        assert_eq!(sender.sent.len(), 1, "降级后应发一条文本");
+        assert!(sender.sent[0].contains("[图片]"), "文本应是图片占位");
+        // 降级成功 → 不算失败，state 正常推进
+        assert!(out.failed.is_empty());
+        assert!(out.committed.contains("wxid_a"));
+    }
+
+    #[test]
+    fn missing_image_data_falls_back_to_text() {
+        // 取不到图片（缺 key / 资源不在本地）同样降级
+        let cfg = tg(&[]);
+        let msgs = vec![image_msg("wxid_a", 7)];
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+        let mut loader = failing_loader;
+
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+
+        assert!(sender.photos.is_empty());
+        assert_eq!(sender.sent.len(), 1);
+        assert!(sender.sent[0].contains("[图片]"));
+        assert!(out.failed.is_empty());
+    }
+
+    #[test]
+    fn image_without_loader_falls_back_to_text() {
+        // 未接入图片提取（loader=None）时，图片消息仍以文本占位发出
+        let cfg = tg(&[]);
+        let msgs = vec![image_msg("wxid_a", 7)];
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None).unwrap();
+
+        assert!(sender.photos.is_empty());
+        assert_eq!(sender.sent.len(), 1);
+        assert!(sender.sent[0].contains("[图片]"));
+        assert!(out.failed.is_empty());
+    }
+
+    #[test]
+    fn text_message_never_calls_send_photo() {
+        let cfg = tg(&[]);
+        let msgs = vec![json!({
+            "username":"wxid_a","chat":"wxid_a","local_id":1,
+            "time":"t","sender":"","content":"普通文本","type_code":1
+        })];
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+        let mut loader = fake_loader;
+
+        forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+
+        assert!(sender.photos.is_empty(), "文本消息不应走 sendPhoto");
+        assert_eq!(sender.sent.len(), 1);
+    }
+
+    #[test]
+    fn is_image_message_detects_type_code_3() {
+        assert!(crate::telegram::is_image_message(&image_msg("a", 1)));
+        assert!(!crate::telegram::is_image_message(&json!({"type_code": 1})));
+        assert!(!crate::telegram::is_image_message(&json!({})));
+    }
+
+    // ── 端到端：真实 multipart 上传到本地 mock ───────────────────────────
+
+    /// 起一个记录原始请求（路径 + 原始 body）的 mock，用于校验 multipart 形态。
+    fn spawn_raw_bot_api() -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log2 = log.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut path = String::new();
+                let mut body = Vec::new();
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                if path.is_empty() {
+                                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                                    path = head
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .split_whitespace()
+                                        .nth(1)
+                                        .unwrap_or("")
+                                        .to_string();
+                                }
+                                let headers = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                                let want: usize = headers
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= end + want {
+                                    body = buf[end..end + want].to_vec();
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                log2.lock().unwrap().push((path, body));
+                let out = br#"{"ok":true,"result":{"message_id":1}}"#;
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        out.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = sock.write_all(out);
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), log)
+    }
+
+    #[test]
+    fn e2e_image_uploads_multipart_to_send_photo() {
+        let (base, log) = spawn_raw_bot_api();
+        let cfg = TelegramConfig {
+            bot_token: "1:T".into(),
+            chat_id: "-100".into(),
+            chat_whitelist: vec![],
+            api_base: Some(base),
+            message_thread_id: None,
+            disable_notification: false,
+        };
+        let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
+        client.set_min_interval_for_test(std::time::Duration::ZERO);
+
+        let msgs = vec![image_msg("wxid_a", 7)];
+        let mut seen = HashSet::new();
+        let mut loader = fake_loader;
+        forward_messages(&mut client, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+
+        let got = log.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "应只发一次请求");
+        let (path, body) = &got[0];
+        assert!(path.ends_with("/sendPhoto"), "应打到 sendPhoto，实际: {path}");
+
+        let text = String::from_utf8_lossy(body);
+        // multipart 的 Content-Type 在请求头里；body 是分段内容
+        assert!(
+            text.contains("formdata-ureq-"),
+            "body 应是 multipart 分段: {text:.200}"
+        );
+        assert!(text.contains("Content-Disposition: form-data"));
+        assert!(text.contains("name=\"photo\""), "应含 photo 字段");
+        assert!(text.contains("filename=\"photo.jpg\""), "应带文件名");
+        assert!(text.contains("name=\"chat_id\""), "应含 chat_id");
+        assert!(text.contains("-100"), "chat_id 值应正确");
+    }
+
+    #[test]
+    fn e2e_photo_failure_degrades_to_text_request() {
+        // 让 mock 对 sendPhoto 返回错误，验证真的降级成 sendMessage
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log2 = log.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut path = String::new();
+                let mut body = Vec::new();
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                if path.is_empty() {
+                                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                                    path = head
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .split_whitespace()
+                                        .nth(1)
+                                        .unwrap_or("")
+                                        .to_string();
+                                }
+                                let headers = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                                let want: usize = headers
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= end + want {
+                                    body = buf[end..end + want].to_vec();
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                log2.lock().unwrap().push(path.clone());
+
+                let (status, out) = if path.ends_with("/sendPhoto") {
+                    ("400 Bad Request", br#"{"ok":false,"error_code":400,"description":"PHOTO_REJECTED"}"#.to_vec())
+                } else {
+                    ("200 OK", br#"{"ok":true,"result":{}}"#.to_vec())
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        out.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = sock.write_all(&out);
+                let _ = body;
+            }
+        });
+
+        let cfg = TelegramConfig {
+            bot_token: "1:T".into(),
+            chat_id: "-100".into(),
+            chat_whitelist: vec![],
+            api_base: Some(format!("http://127.0.0.1:{port}")),
+            message_thread_id: None,
+            disable_notification: false,
+        };
+        let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
+        client.set_min_interval_for_test(std::time::Duration::ZERO);
+
+        let msgs = vec![image_msg("wxid_a", 7)];
+        let mut seen = HashSet::new();
+        let mut loader = fake_loader;
+        let out = forward_messages(&mut client, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+
+        let paths = log.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2, "应先试 sendPhoto 再降级 sendMessage: {paths:?}");
+        assert!(paths[0].ends_with("/sendPhoto"));
+        assert!(paths[1].ends_with("/sendMessage"));
+        // 降级成功，不算失败
+        assert!(out.failed.is_empty());
     }
 }
