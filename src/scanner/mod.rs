@@ -72,6 +72,30 @@ pub fn scan_keys_with_options(db_dir: &Path, opts: ScanOptions<'_>) -> Result<Ve
     }
 }
 
+/// 查找正在运行的微信进程 PID。
+///
+/// 各平台的进程名不同（Linux `wechat`/`weixin`，macOS `WeChat`，
+/// Windows `Weixin.exe`），判定方式也不同。`wx doctor` 和扫描器必须共用
+/// 这一份实现，否则会出现"扫描器找到了、doctor 说没运行"的自相矛盾输出。
+pub fn find_wechat_pid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        return linux::find_wechat_pid();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos::find_wechat_pid().map(|p| p as u32);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows::find_wechat_pid();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// 读取 DB 文件前 16 字节作为 salt（hex），如果是明文 SQLite 则返回 None
 pub fn read_db_salt(path: &Path) -> Option<String> {
     let mut buf = [0u8; 16];

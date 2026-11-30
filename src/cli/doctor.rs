@@ -3,6 +3,7 @@
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use crate::config;
@@ -66,8 +67,9 @@ pub fn cmd_doctor(json: bool, fix: bool) -> Result<()> {
 fn run_checks() -> Vec<Check> {
     let mut out = Vec::new();
 
-    // WeChat process
-    let wechat_pid = find_wechat_pid();
+    // WeChat process —— 复用扫描器的判定：Linux 上进程名是 wechat/weixin，
+    // 用 `pgrep -x WeChat` 会永远匹配不到，和 init 的结论打架。
+    let wechat_pid = scanner::find_wechat_pid();
     out.push(Check {
         name: "WeChat 进程".into(),
         ok: wechat_pid.is_some(),
@@ -336,19 +338,6 @@ fn format_missing_preview(items: &[scanner::MissingDb], max: usize) -> String {
     } else {
         parts.join(", ")
     }
-}
-
-fn find_wechat_pid() -> Option<u32> {
-    let out = Command::new("pgrep").args(["-x", "WeChat"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
 }
 
 fn read_key_for(keys_path: &Path, rel: &str) -> Option<String> {
