@@ -152,7 +152,8 @@ fn meta_for_shards(
 ///
 /// - `returned_max`：本轮结果里该会话的最大 timestamp（有消息才有值）
 /// - `prev`：上一轮的旧水位（首次调用为 None）
-/// - `no_shards`：本轮分片路由**一片都没找到**（缺 key / meta 过期 / 消息未落盘）
+/// - `no_shards`：本轮分片路由**一片都没找到**（缺 key / meta 过期 / 消息未落盘）。
+///   仅供诊断：它不再影响水位决策，因为推进水位会静默丢消息。
 /// - `session_ts`：session.db 里该会话的 last_timestamp（实时值）
 ///
 /// 关键：`no_shards` 时必须推进到 `session_ts`。否则旧水位永远追不上
@@ -161,7 +162,7 @@ fn meta_for_shards(
 fn next_watermark(
     returned_max: Option<i64>,
     prev: Option<i64>,
-    no_shards: bool,
+    _no_shards: bool,
     session_ts: i64,
 ) -> i64 {
     // 有消息返回：advance 到 returned_max。返回的最大 ts 通常 ≤ session_ts，
@@ -169,17 +170,18 @@ fn next_watermark(
     if let Some(ts) = returned_max {
         return ts;
     }
-    // 分片路由没找到任何数据 → 必须推进，打破死锁。
-    // 代价是这一轮的消息可能看不到（需用 wx history 补），
-    // 但远好于永久卡住、后续所有新消息都收不到。
-    if no_shards {
-        return session_ts;
-    }
-    // 扫过分片但没挤进结果（被 limit 截断）：保留旧水位，下轮重试。
+    // 没有消息返回（无论是分片没找到、还是被 limit 截断）：
+    // 都保留旧水位，下轮重试。
+    //
+    // 这里**绝不能**推进到 session_ts。推进等于宣称"这段已经处理过了"，
+    // 但消息其实一条都没取到 —— 那会把这段消息永久跳过（静默丢消息），
+    // 而且用户从输出上看不出任何异常，只会发现某些消息从来没出现过。
+    // 宁可每轮重复查询（分片修好后自然就取到了），也不要丢。
     if let Some(p) = prev {
         return p;
     }
-    // 首次 + 截断：推进到 session_ts，避免水位锁死在 fallback 导致每轮回扫 24h。
+    // 首次调用就没取到消息：推进到 session_ts，避免水位锁死在 fallback
+    // 导致每轮都回扫 24h。首次本就没有"已处理"的历史，不会丢东西。
     session_ts
 }
 
@@ -3724,11 +3726,19 @@ pub async fn q_new_messages(
             .unwrap_or(fallback_ts);
         // 用 since 做分片时间路由，跳过冷库
         let since_for_route = Some(since_ts.saturating_add(1));
-        let (shards, _) = find_msg_shards(db, names, uname, since_for_route, None).await?;
+        let (shards, shards_scanned) =
+            find_msg_shards(db, names, uname, since_for_route, None).await?;
         if shards.is_empty() {
-            // 记录：该会话这一轮一片都没扫到。下面重建 state 时要靠它
-            // 区分"被 limit 截断"和"路由压根没找到数据"，后者必须推进游标。
             chats_without_shards.insert(uname.clone());
+            // 诊断：区分"分片被时间窗过滤"和"压根没打开分片"，
+            // 这两种的修法完全不同（前者调窗口/清 meta，后者查密钥/权限）。
+            eprintln!(
+                "[new-messages] {} 无可用分片（since={}，已扫描 {} 个分片，共 {} 个候选）",
+                uname,
+                since_ts,
+                shards_scanned,
+                names.msg_db_keys.len()
+            );
             continue;
         }
         for shard in &shards {
@@ -6115,24 +6125,25 @@ mod next_watermark_tests {
         );
     }
 
-    /// 核心回归：分片路由一片都没找到时，必须推进到 session_ts。
+    /// 核心回归：分片找不到时**不能**推进水位。
     ///
-    /// 旧实现这里是 `(false, Some(prev)) => prev`，于是：
-    /// session.db 一直在前进、分片一直查不到 → 水位永远停在旧值 → 永久死锁，
-    /// 表现为 `new_state` 冻结、`count: 0`、`shards_scanned: 0`。
+    /// 推进水位等于宣称"这段处理过了"，但消息一条都没取到 —— 会静默丢消息，
+    /// 用户只会发现某些消息从来没出现过，从输出上看不出异常。
+    /// 宁可保留旧水位每轮重试，等分片能被正确打开后自然取到。
     #[test]
-    fn advances_past_stall_when_no_shards_found() {
-        let prev = 1_796_090_117; // 用户输出里冻结的值
-        let session_ts = 1_796_092_213; // session.db 里更新后的值
+    fn keeps_watermark_when_no_shards_found() {
+        let prev = 1_796_090_117;
+        let session_ts = 1_796_093_164;
         let got = next_watermark(None, Some(prev), true, session_ts);
 
-        assert_eq!(got, session_ts, "路由找不到分片时必须推进，否则永久卡死");
-        assert!(got > prev, "水位必须前进");
+        assert_eq!(got, prev, "找不到分片时必须保留旧水位，不能跳过这段消息");
+        assert!(got < session_ts, "不能推进到 session_ts（会丢消息）");
     }
 
-    /// 首次调用且分片找不到 → 同样推进，不要锁在 fallback
+    /// 首次调用且分片找不到：没有"已处理"历史，推进到 session_ts 不丢东西，
+    /// 且能避免水位锁死在 fallback 导致每轮回扫 24h。
     #[test]
-    fn advances_on_first_call_when_no_shards_found() {
+    fn first_call_without_shards_uses_session_ts() {
         assert_eq!(
             next_watermark(None, None, true, 1_796_092_213),
             1_796_092_213
@@ -6157,9 +6168,9 @@ mod next_watermark_tests {
         );
     }
 
-    /// 水位不允许倒退：session_ts 比 prev 小（时钟回拨/会话被清）时按规则推进
+    /// 水位不允许倒退：即使 session_ts 变小（时钟回拨），也保持旧水位重试
     #[test]
-    fn no_shards_always_uses_session_ts_even_if_smaller() {
-        assert_eq!(next_watermark(None, Some(1_000), true, 900), 900);
+    fn never_regresses_watermark_when_no_shards() {
+        assert_eq!(next_watermark(None, Some(1_000), true, 900), 1_000);
     }
 }
