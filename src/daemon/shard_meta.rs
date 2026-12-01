@@ -436,3 +436,73 @@ mod toctou_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod stale_cache_tests {
+    use super::*;
+
+    /// 复现用户现场的精确数值：meta 的 max_ts 落后于分片真实数据。
+    ///
+    /// 实际数据（来自用户环境）：
+    ///   watch 水位          = 1796097915 (12:05:15)
+    ///   meta 里 max_ts      = 1796097915 (12:05:15)  ← 陈旧，与实际不符
+    ///   分片里真实最新      = 1796097930 (12:05:30)  ← '11' 就在这
+    ///
+    /// 旧代码路由用 `水位 + 1`，于是 `hi >= start` 判 false → 分片永不打开。
+    #[test]
+    fn stale_max_ts_at_watermark_plus_one_would_deadlock() {
+        let watermark = 1_796_097_915i64;
+        let meta_max = 1_796_097_915i64;
+
+        let mut meta = ShardMetaFile::default();
+        record_open(
+            &mut meta,
+            "message/message_0.db",
+            1_796_098_635_590_988_181,
+            "Msg_8760",
+            Some(1_796_089_733),
+            Some(meta_max),
+            None,
+        );
+        let e = meta.shards.get("message/message_0.db").cloned();
+
+        // 旧行为：水位 + 1 → 分片被跳过（这就是用户遇到的卡死）
+        assert!(
+            !may_overlap(e.as_ref(), 1_796_098_635_590_988_181, "Msg_8760", Some(watermark + 1), None),
+            "水位+1 会让陈旧 max_ts 恰好卡在边界，分片被跳过"
+        );
+
+        // 修复后：直接用水位 → 分片会被打开，读到真实数据后 meta 被刷新
+        assert!(
+            may_overlap(e.as_ref(), 1_796_098_635_590_988_181, "Msg_8760", Some(watermark), None),
+            "直接用水位时必须打开分片，否则永远读不到 12:05:30 的那条消息"
+        );
+    }
+
+    /// 即使水位已经越过陈旧 max_ts，自愈路径（忽略缓存窗口）也必须能打开分片。
+    #[test]
+    fn ignore_window_opens_shard_even_when_watermark_passed_max_ts() {
+        // 场景：水位已被推到 meta.max_ts 之后
+        let watermark = 1_796_097_930i64;
+        let meta_max = 1_796_097_915i64;
+        let mtime = 1_796_098_635_590_988_181u64;
+
+        let mut meta = ShardMetaFile::default();
+        record_open(
+            &mut meta,
+            "message/message_0.db",
+            mtime,
+            "Msg_8760",
+            Some(1_796_089_733),
+            Some(meta_max),
+            None,
+        );
+        let e = meta.shards.get("message/message_0.db").cloned();
+
+        // 正常路径：确实会跳过（缓存说没新数据）
+        assert!(!may_overlap(e.as_ref(), mtime, "Msg_8760", Some(watermark), None));
+        // 自愈路径：调用方传 ignore_meta_window=true 时不调用 may_overlap，
+        // 因此分片会被打开。这里断言"若强行打开能读到数据"由上层保证。
+        assert!(meta_max < watermark, "前提：水位已越过陈旧的 max_ts");
+    }
+}

@@ -1337,6 +1337,25 @@ async fn find_msg_shards(
     since: Option<i64>,
     until: Option<i64>,
 ) -> Result<(Vec<MessageShard>, usize)> {
+    find_msg_shards_ext(db, names, username, since, until, false).await
+}
+
+/// `find_msg_shards` 的扩展版。
+///
+/// `ignore_meta_window = true` 时不因 shard-meta 缓存的时间窗跳过任何分片，
+/// 而是逐个打开读取真实 min/max（并顺手刷新 meta）。
+///
+/// 用于自愈：缓存里的 max_ts 可能是"读到陈旧解密副本时"记下的，比实际数据旧。
+/// 一旦它落后于水位，正常路由会永远跳过该分片，meta 也就永远得不到刷新 ——
+/// 表现为"前几条正常、之后新消息一条都收不到"。
+async fn find_msg_shards_ext(
+    db: &DbCache,
+    names: &Names,
+    username: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    ignore_meta_window: bool,
+) -> Result<(Vec<MessageShard>, usize)> {
     let table_name = format!("Msg_{:x}", md5::compute(username.as_bytes()));
     if !msg_table_re().is_match(&table_name) {
         return Ok((Vec::new(), 0));
@@ -1355,7 +1374,9 @@ async fn find_msg_shards(
             .join(rel_key.replace('/', std::path::MAIN_SEPARATOR_STR));
         let src_mtime = super::shard_meta::source_mtime_ns(&src_path);
         let entry = meta_file.shards.get(rel_key);
-        if !super::shard_meta::may_overlap(entry, src_mtime, &table_name, since, until) {
+        if !ignore_meta_window
+            && !super::shard_meta::may_overlap(entry, src_mtime, &table_name, since, until)
+        {
             continue;
         }
         if entry
@@ -3727,17 +3748,43 @@ pub async fn q_new_messages(
             .and_then(|m| m.get(uname))
             .copied()
             .unwrap_or(fallback_ts);
-        // 用 since 做分片时间路由，跳过冷库
-        let since_for_route = Some(since_ts.saturating_add(1));
-        let (shards, shards_scanned) =
+        // 用 since 做分片时间路由，跳过冷库。
+        //
+        // 这里**不能**写 `since_ts + 1`。shard-meta 里的 max_ts 只是"上次打开时
+        // 看到的"缓存值，可能已经陈旧（消息写进分片了但还没重新打开过）。
+        // 一旦水位恰好等于这个陈旧 max_ts，加 1 会让 `may_overlap` 的
+        // `hi >= start` 判为 false → 分片永远不被打开 → meta 永远不刷新
+        // → 卡死。用户看到的就是前几条正常、之后新消息一条都收不到。
+        //
+        // 直接用 since_ts：缓存 max_ts 等于水位时仍会打开分片（相等也满足
+        // `hi >= start`），读到真实数据后 meta 自然被刷新；真正的
+        // "只要比水位新"过滤由 SQL 的 `create_time > ?` 完成，不会多返回。
+        let since_for_route = Some(since_ts);
+        let (mut shards, mut shards_scanned) =
             find_msg_shards(db, names, uname, since_for_route, None).await?;
+
+        // 自愈：常规路由一个分片都没打开，但 session.db 明确说这个会话有新消息
+        // （它出现在 `changed` 里就是这个意思）。这几乎只可能是 shard-meta 里
+        // 缓存的 max_ts 落后于真实数据 —— 记录时读到了陈旧的解密副本，却把
+        // 当时的源文件 mtime 一起存了下来，于是缓存永远"看起来有效"。
+        // 结果：分片被永久跳过，meta 也永远得不到刷新，新消息再也查不到。
+        // 这里强制重读一次（忽略缓存时间窗），读到真实值后 meta 会被修正。
+        if shards.is_empty() {
+            eprintln!(
+                "[new-messages] {} 常规路由无分片（since={}，已扫描 {} 个），\
+                 强制重读以校验 shard-meta 缓存",
+                uname, since_ts, shards_scanned
+            );
+            let (retry, retry_scanned) =
+                find_msg_shards_ext(db, names, uname, since_for_route, None, true).await?;
+            shards = retry;
+            shards_scanned += retry_scanned;
+        }
+
         if shards.is_empty() {
             chats_without_shards.insert(uname.clone());
-            // 诊断用：区分"被时间窗过滤"与"压根没打开分片"。
-            // 不做强制重扫——新消息到达会改变 WAL mtime，从而自然触发重新打开
-            // 并刷新 shard-meta；强制重扫会让"本轮确实没新消息"也反复全量打开分片。
             eprintln!(
-                "[new-messages] {} 无可用分片（since={}，已扫描 {} 个，候选 {} 个）",
+                "[new-messages] {} 仍无可用分片（since={}，共扫描 {} 个，候选 {} 个）",
                 uname,
                 since_ts,
                 shards_scanned,
