@@ -80,7 +80,19 @@ pub fn save(meta: &ShardMetaFile) {
     }
 }
 
+/// 分片源文件的"数据新鲜度"时间戳：取主 `.db` 与 `-wal` 的较大 mtime。
+///
+/// 只看主 `.db` 会漏消息：微信常把新消息只 append 进 WAL，主文件 mtime
+/// 长时间不变。此时缓存的 `max_ts` 会被当成最新值，`may_overlap` 判定
+/// "该分片没有新数据"而跳过它，导致 `new-messages` / `watch` 查不到新消息，
+/// 而直接读 `session.db` 的 `sessions` 却能看到。
 pub fn source_mtime_ns(path: &Path) -> u64 {
+    let db = file_mtime_ns(path);
+    let wal = file_mtime_ns(&wal_path_for(path));
+    db.max(wal)
+}
+
+fn file_mtime_ns(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .map(|t| {
@@ -89,6 +101,13 @@ pub fn source_mtime_ns(path: &Path) -> u64 {
                 .unwrap_or(0)
         })
         .unwrap_or(0)
+}
+
+/// `foo.db` → `foo.db-wal`
+fn wal_path_for(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push("-wal");
+    PathBuf::from(s)
 }
 
 /// 判断分片是否可能与 [since, until] 时间窗重叠。
@@ -233,5 +252,111 @@ mod tests {
             Some(1_700_000_000),
             Some(1_700_000_050)
         ));
+    }
+}
+
+#[cfg(test)]
+mod wal_freshness_tests {
+    use super::*;
+
+    fn temp_db(label: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "wx-shardmeta-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p.join("message_0.db")
+    }
+
+    /// 核心回归：新消息只写入 WAL 时，主 .db mtime 不变，
+    /// 但 `source_mtime_ns` 必须能看到变化，从而让 meta 判定为过期。
+    #[test]
+    fn source_mtime_tracks_wal_growth() {
+        let db = temp_db("wal-grow");
+        std::fs::write(&db, b"db").unwrap();
+        let before = source_mtime_ns(&db);
+
+        // 只写 WAL，不动主 .db
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(wal_path_for(&db), b"wal-data").unwrap();
+        let after = source_mtime_ns(&db);
+
+        assert!(
+            after > before,
+            "WAL 变化后 source_mtime_ns 必须变大（before={before}, after={after}）"
+        );
+        std::fs::remove_dir_all(db.parent().unwrap()).ok();
+    }
+
+    /// 主 .db 未变、只有 WAL 变 → `may_overlap` 必须判定 meta 过期并放行分片。
+    #[test]
+    fn wal_growth_makes_meta_stale_so_shard_is_opened() {
+        let db = temp_db("wal-stale");
+        std::fs::write(&db, b"db").unwrap();
+
+        // 记录一次 meta：该表最大 ts = 1000
+        let mut meta = ShardMetaFile::default();
+        record_open(
+            &mut meta,
+            "message/message_0.db",
+            &db,
+            "Msg_aaa",
+            Some(900),
+            Some(1000),
+            None,
+        );
+        let e = meta.shards.get("message/message_0.db").cloned();
+
+        // 仅 WAL 增长（模拟微信写入新消息）
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(wal_path_for(&db), b"new-frames").unwrap();
+        let fresh_mtime = source_mtime_ns(&db);
+
+        // since=1001 时，若仍用旧 max_ts(1000) 会判 false（跳过 → 漏消息）
+        assert!(
+            may_overlap(e.as_ref(), fresh_mtime, "Msg_aaa", Some(1001), None),
+            "WAL 有新数据时必须重新打开分片，否则 new-messages 会漏消息"
+        );
+        std::fs::remove_dir_all(db.parent().unwrap()).ok();
+    }
+
+    /// 没有 WAL 且主 .db 未变时，仍应正常跳过（不要因为修这个 bug 而每次都全量扫）。
+    #[test]
+    fn unchanged_shard_without_wal_is_still_skipped() {
+        let db = temp_db("no-wal");
+        std::fs::write(&db, b"db").unwrap();
+
+        let mut meta = ShardMetaFile::default();
+        record_open(
+            &mut meta,
+            "message/message_0.db",
+            &db,
+            "Msg_aaa",
+            Some(900),
+            Some(1000),
+            None,
+        );
+        let e = meta.shards.get("message/message_0.db").cloned();
+        let same_mtime = source_mtime_ns(&db);
+
+        assert!(
+            !may_overlap(e.as_ref(), same_mtime, "Msg_aaa", Some(1001), None),
+            "文件未变且无 WAL 时应保持跳过，避免退化成全量扫描"
+        );
+        std::fs::remove_dir_all(db.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn wal_path_is_derived_correctly() {
+        assert_eq!(
+            wal_path_for(Path::new("/a/b/message_0.db")),
+            PathBuf::from("/a/b/message_0.db-wal")
+        );
     }
 }
