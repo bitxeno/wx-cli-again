@@ -155,17 +155,28 @@ pub fn may_overlap(
 }
 
 /// 记录一次打开后的 **per-table** 时间范围。
+///
+/// ⚠️ `source_mtime` 必须由调用方在**读取数据之前**采样并传进来。
+///
+/// 这里有个容易踩的 TOCTOU 竞态：如果在本函数内部（读数据之后）才算 mtime，
+/// 微信可能恰好在"读 MAX(create_time)"和"算 mtime"之间写入新消息，于是落盘成
+/// `(mtime=新, max_ts=旧)` 这种矛盾组合。之后文件不再变化，`may_overlap`
+/// 认为 meta 未过期，就会一直用旧的 `max_ts` 去比 since —— 分片被永久跳过，
+/// 新消息再也查不到（`shards_scanned` 一直是 0）。
+///
+/// 传"读数据前"的 mtime 则相反：若期间有新写入，实际 mtime 会大于记录值，
+/// `may_overlap` 判定过期并重新打开，只是多扫一次，不会漏消息。
 pub fn record_open(
     meta: &mut ShardMetaFile,
     rel_key: &str,
-    source_path: &Path,
+    source_mtime: u64,
     table: &str,
     min_ts: Option<i64>,
     max_ts: Option<i64>,
     shard_start: Option<i64>,
 ) {
     let e = meta.shards.entry(rel_key.to_string()).or_default();
-    e.source_mtime_ns = source_mtime_ns(source_path);
+    e.source_mtime_ns = source_mtime;
     if shard_start.is_some() {
         e.shard_start = shard_start;
     }
@@ -221,7 +232,7 @@ mod tests {
         record_open(
             &mut meta,
             "message/message_0.db",
-            &path,
+            0,
             "Msg_aaa",
             Some(1_700_000_000),
             Some(1_700_000_100),
@@ -300,12 +311,13 @@ mod wal_freshness_tests {
         let db = temp_db("wal-stale");
         std::fs::write(&db, b"db").unwrap();
 
-        // 记录一次 meta：该表最大 ts = 1000
+        // 记录一次 meta：该表最大 ts = 1000，mtime 取"读数据前"的值
+        let mtime_before_read = source_mtime_ns(&db);
         let mut meta = ShardMetaFile::default();
         record_open(
             &mut meta,
             "message/message_0.db",
-            &db,
+            mtime_before_read,
             "Msg_aaa",
             Some(900),
             Some(1000),
@@ -336,7 +348,7 @@ mod wal_freshness_tests {
         record_open(
             &mut meta,
             "message/message_0.db",
-            &db,
+            0,
             "Msg_aaa",
             Some(900),
             Some(1000),
@@ -357,6 +369,70 @@ mod wal_freshness_tests {
         assert_eq!(
             wal_path_for(Path::new("/a/b/message_0.db")),
             PathBuf::from("/a/b/message_0.db-wal")
+        );
+    }
+}
+
+#[cfg(test)]
+mod toctou_tests {
+    use super::*;
+
+    /// 复现用户环境的精确组合：meta 记录的 mtime 是"读数据之后"的新值，
+    /// 而 max_ts 是"读数据之前"的旧值 → 该分片之后被永久跳过。
+    ///
+    /// 修复后 record_open 只接受"读数据前"的 mtime，这个矛盾组合不会再产生。
+    #[test]
+    fn inconsistent_meta_from_late_mtime_would_skip_shard() {
+        let mut meta = ShardMetaFile::default();
+        let old_max_ts = 1_796_091_900; // 10:25，读数据时的真实上限
+        let new_mtime = 1_796_093_164_000_000_000u64; // 10:46，之后才算的 WAL mtime
+
+        // 模拟旧实现的落盘结果：(mtime=新, max_ts=旧)
+        record_open(
+            &mut meta,
+            "message/message_0.db",
+            new_mtime,
+            "Msg_8760",
+            Some(1_796_089_733),
+            Some(old_max_ts),
+            None,
+        );
+        let e = meta.shards.get("message/message_0.db").cloned();
+
+        // 之后文件不再变化（mtime 相同），since 却已推进到 10:46
+        let same_mtime = new_mtime;
+        let would_open = may_overlap(e.as_ref(), same_mtime, "Msg_8760", Some(1_796_093_165), None);
+
+        assert!(
+            !would_open,
+            "这组矛盾数据必然导致跳过分片 —— 正是用户看到的 shards_scanned: 0"
+        );
+    }
+
+    /// 修复后的正确组合：mtime 取"读数据前"的值。
+    /// 若期间有新写入，实际 mtime 会更大 → 判定过期 → 重新打开 → 不漏消息。
+    #[test]
+    fn pre_read_mtime_keeps_shard_reopenable() {
+        let mut meta = ShardMetaFile::default();
+        let mtime_before_read = 1_796_091_000_000_000_000u64;
+        let old_max_ts = 1_796_091_900;
+
+        record_open(
+            &mut meta,
+            "message/message_0.db",
+            mtime_before_read,
+            "Msg_8760",
+            Some(1_796_089_733),
+            Some(old_max_ts),
+            None,
+        );
+        let e = meta.shards.get("message/message_0.db").cloned();
+
+        // 读数据期间微信又写了 → 实际 mtime 更大
+        let mtime_now = mtime_before_read + 5_000_000_000;
+        assert!(
+            may_overlap(e.as_ref(), mtime_now, "Msg_8760", Some(1_796_093_165), None),
+            "mtime 比记录值大时必须重新打开分片，从而补上遗漏的消息"
         );
     }
 }

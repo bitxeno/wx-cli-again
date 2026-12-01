@@ -1424,10 +1424,13 @@ async fn find_msg_shards(
             continue;
         }
 
+        // 传循环开头采样的 src_mtime（读数据之前），而不是让 record_open
+        // 内部重新取——否则微信在这中间写入会造成 (mtime=新, max_ts=旧)
+        // 的矛盾组合，导致该分片之后被永久跳过。
         super::shard_meta::record_open(
             &mut meta_file,
             rel_key,
-            &src_path,
+            src_mtime,
             &table_name,
             min_ts,
             max_ts,
@@ -3730,10 +3733,11 @@ pub async fn q_new_messages(
             find_msg_shards(db, names, uname, since_for_route, None).await?;
         if shards.is_empty() {
             chats_without_shards.insert(uname.clone());
-            // 诊断：区分"分片被时间窗过滤"和"压根没打开分片"，
-            // 这两种的修法完全不同（前者调窗口/清 meta，后者查密钥/权限）。
+            // 诊断用：区分"被时间窗过滤"与"压根没打开分片"。
+            // 不做强制重扫——新消息到达会改变 WAL mtime，从而自然触发重新打开
+            // 并刷新 shard-meta；强制重扫会让"本轮确实没新消息"也反复全量打开分片。
             eprintln!(
-                "[new-messages] {} 无可用分片（since={}，已扫描 {} 个分片，共 {} 个候选）",
+                "[new-messages] {} 无可用分片（since={}，已扫描 {} 个，候选 {} 个）",
                 uname,
                 since_ts,
                 shards_scanned,
