@@ -880,11 +880,14 @@ mod tests {
 
         let msgs = vec![
             json!({"username":"1@chatroom","chat":"家人群","local_id":10,
-                   "time":"2026-11-30 12:30","sender":"张三","content":"你好"}),
+                   "time":"2026-11-30 12:30","sender":"张三","content":"你好",
+                   "is_group":true}),
             json!({"username":"2@chatroom","chat":"同事群","local_id":11,
-                   "time":"2026-11-30 12:31","sender":"李四","content":"不应转发"}),
+                   "time":"2026-11-30 12:31","sender":"李四","content":"不应转发",
+                   "is_group":true}),
             json!({"username":"wxid_priv","chat":"王五","local_id":12,
-                   "time":"2026-11-30 12:32","sender":"","content":"私聊也不该转发"}),
+                   "time":"2026-11-30 12:32","sender":"","content":"私聊也不该转发",
+                   "is_group":false}),
         ];
         let mut seen = HashSet::new();
         let out = forward_messages(&mut client, &cfg, &msgs, &mut seen, None).unwrap();
@@ -898,7 +901,10 @@ mod tests {
         assert_eq!(got.len(), 1, "只有白名单内的一条被发出，实际: {got:?}");
         assert_eq!(got[0]["chat_id"], "-100999");
         let text = got[0]["text"].as_str().unwrap();
-        assert_eq!(text, "2026-11-30 12:30 [家人群] 张三: 你好");
+        assert_eq!(
+            text,
+            "[2026-11-30 12:30] [家人群] 张三:\n你好\n#微信 #家人群"
+        );
     }
 
     #[test]

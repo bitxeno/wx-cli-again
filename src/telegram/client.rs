@@ -62,6 +62,32 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+/// 截断但**保留最后一行**（标签行），正文中间用省略号代替。
+///
+/// `format_message` 把 `#微信 #群名` 放在末行。直接 `truncate_chars` 会从尾部
+/// 截断，长消息的标签就没了——而标签正是用来检索的，丢了等于白加。
+///
+/// 做法：末行固定保留，其余空间给前半部分，被省略的内容用 `…` 标记。
+/// 若末行本身超过 `max`，退回普通截断（此时保标签已不可能）。
+pub fn truncate_keeping_last_line(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let Some((body, last)) = text.rsplit_once('\n') else {
+        return truncate_chars(text, max);
+    };
+    let last_len = last.chars().count();
+    // 末行 + 换行 + 至少一个省略号位置
+    if last_len + 2 > max {
+        return truncate_chars(text, max);
+    }
+    let body_budget = max - last_len - 1; // 给换行留 1
+    let keep = body_budget.saturating_sub(1); // 再留 1 给省略号
+    let mut head: String = body.chars().take(keep).collect();
+    head.push('…');
+    format!("{head}\n{last}")
+}
+
 /// `sendMessage` 返回的 Telegram 错误信息（已脱敏，不含 token）。
 #[derive(Debug)]
 pub struct SendError {
@@ -127,7 +153,7 @@ impl TelegramClient {
 
     /// 发送一条文本；超长自动截断，429 按 `retry_after` 等待后重试。
     pub fn send_text(&mut self, text: &str) -> Result<(), SendError> {
-        let text = truncate_chars(text, MAX_TEXT_CHARS);
+        let text = truncate_keeping_last_line(text, MAX_TEXT_CHARS);
         self.throttle();
         self.with_rate_limit_retry(|c| c.post_send_message(&text))
     }
@@ -156,7 +182,7 @@ impl TelegramClient {
             });
         }
 
-        let caption = caption.map(|c| truncate_chars(c, MAX_CAPTION_CHARS));
+        let caption = caption.map(|c| truncate_keeping_last_line(c, MAX_CAPTION_CHARS));
         self.throttle();
         self.with_rate_limit_retry(|c| c.post_send_photo(data, filename, caption.as_deref()))
     }
@@ -575,5 +601,72 @@ mod tests {
             sent_chars <= MAX_TEXT_CHARS,
             "应截断到 {MAX_TEXT_CHARS} 字符以内，实际 {sent_chars}"
         );
+    }
+}
+
+#[cfg(test)]
+mod keep_last_line_tests {
+    use super::*;
+
+    /// 核心回归：长正文被截断时，末行的标签必须保住。
+    ///
+    /// `format_message` 把 `#微信 #群名` 放最后一行。旧的 `truncate_chars`
+    /// 从尾部切，标签会先没掉——标签正是用来检索的，丢了等于没加。
+    #[test]
+    fn long_body_keeps_tag_line() {
+        let body = "中".repeat(MAX_CAPTION_CHARS + 500);
+        let text = format!("[t] [群]:\n{body}\n#微信 #家人群");
+        let out = truncate_keeping_last_line(&text, MAX_CAPTION_CHARS);
+
+        assert!(out.ends_with("#微信 #家人群"), "标签行必须保留，实际结尾: {}", &out[out.len().saturating_sub(30)..]);
+        assert!(out.chars().count() <= MAX_CAPTION_CHARS, "不能超过上限");
+        assert!(out.contains('…'), "被省略的正文要有省略标记");
+        assert!(out.starts_with("[t] [群]:"), "首行信息也要保留");
+    }
+
+    /// 未超长时原样返回，不动内容。
+    #[test]
+    fn short_text_is_unchanged() {
+        let t = "[t] [c]:\nhi\n#微信 #c";
+        assert_eq!(truncate_keeping_last_line(t, MAX_CAPTION_CHARS), t);
+    }
+
+    /// 没有换行的单行文本退回普通截断。
+    #[test]
+    fn single_line_falls_back_to_plain_truncate() {
+        let t = "中".repeat(100);
+        let out = truncate_keeping_last_line(&t, 10);
+        assert_eq!(out.chars().count(), 10);
+        assert!(out.ends_with('…'));
+    }
+
+    /// 末行本身过长时无法保标签，退回普通截断（不能超限）。
+    #[test]
+    fn oversized_last_line_falls_back() {
+        let t = format!("a\n{}", "b".repeat(100));
+        let out = truncate_keeping_last_line(&t, 10);
+        assert_eq!(out.chars().count(), 10, "必须仍遵守上限");
+    }
+
+    /// 文本消息用 4096 上限，同样保标签。
+    #[test]
+    fn long_text_message_keeps_tag_line() {
+        let body = "字".repeat(MAX_TEXT_CHARS + 100);
+        let text = format!("[t] [群] 某人:\n{body}\n#微信 #群");
+        let out = truncate_keeping_last_line(&text, MAX_TEXT_CHARS);
+        assert!(out.ends_with("#微信 #群"));
+        assert!(out.chars().count() <= MAX_TEXT_CHARS);
+    }
+
+    /// 中文/emoji 不被劈开。
+    #[test]
+    fn does_not_split_utf8() {
+        let body = "🎉".repeat(2000);
+        let text = format!("h\n{body}\n#微信");
+        let out = truncate_keeping_last_line(&text, 100);
+        assert!(out.chars().count() <= 100);
+        assert!(out.ends_with("#微信"));
+        // 能正常解析成字符说明没劈开
+        assert!(out.chars().all(|c| c != '\u{FFFD}'));
     }
 }

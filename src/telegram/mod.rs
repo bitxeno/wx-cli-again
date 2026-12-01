@@ -136,32 +136,68 @@ pub fn message_local_id(msg: &serde_json::Value) -> Option<i64> {
 
 /// 把一条 `new_messages` 消息渲染成 Telegram 文本。
 ///
-/// 形如 `2026-11-30 12:30 [家人群] 张三: 你好`；私聊没有 sender 段。
+/// 两段式布局：
+///
+/// ```text
+/// [2026-11-30 12:30] [家人群]:
+/// 你好
+/// #微信 #家人群
+/// ```
+///
+/// 首行是时间与来源（群聊用群名，私聊用对方昵称），第二行起是消息正文，
+/// 末行是标签：固定 `#微信`，再加一个话题标签——群聊取群名、私聊取对方昵称，
+/// 方便在 Telegram 里按来源检索。
+///
+/// 空字段会整段省略，不留悬空的分隔符或空标签。
 pub fn format_message(msg: &serde_json::Value) -> String {
     let time = msg.get("time").and_then(|v| v.as_str()).unwrap_or("");
     let chat = msg.get("chat").and_then(|v| v.as_str()).unwrap_or("");
     let sender = msg.get("sender").and_then(|v| v.as_str()).unwrap_or("");
     let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let is_group = msg
+        .get("is_group")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
+    // ── 首行：[时间] [来源]: ─────────────────────────────────────────────
+    // 群聊在来源后补发送者，否则看不出群里是谁说的。
     let mut head = String::new();
     if !time.is_empty() {
+        head.push('[');
         head.push_str(time);
-        head.push(' ');
+        head.push_str("] ");
     }
     head.push('[');
     head.push_str(chat);
     head.push(']');
-    if !sender.is_empty() {
+    if is_group && !sender.is_empty() {
         head.push(' ');
         head.push_str(sender);
-        head.push(':');
+    }
+    head.push(':');
+
+    // ── 标签行：#微信 + 来源话题 ─────────────────────────────────────────
+    // 标签名去掉空白并合并连续空格：Telegram 的 hashtag 遇到空格就断了，
+    // "家人 群" 会变成两个标签，其中一个只剩半截名字。
+    let mut tags = String::from("#微信");
+    let topic = tag_name(chat);
+    if !topic.is_empty() {
+        tags.push_str(" #");
+        tags.push_str(&topic);
     }
 
     if content.is_empty() {
-        head
+        format!("{head}\n{tags}")
     } else {
-        format!("{head} {content}")
+        format!("{head}\n{content}\n{tags}")
     }
+}
+
+/// 把显示名转成可用的 Telegram hashtag 主体。
+///
+/// 去掉空白并合并连续空白；若结果为空则返回空串（调用方据此省略该标签）。
+fn tag_name(display: &str) -> String {
+    display.split_whitespace().collect::<Vec<_>>().join("_")
 }
 
 #[cfg(test)]
@@ -295,38 +331,95 @@ mod tests {
     // ── 格式化 ───────────────────────────────────────────────────────────
 
     #[test]
-    fn format_group_message_includes_sender() {
+    fn format_group_message_uses_group_as_tag() {
         let msg = json!({
             "time": "2026-11-30 12:30",
             "chat": "家人群",
             "sender": "张三",
-            "content": "你好"
+            "content": "你好",
+            "is_group": true
         });
-        assert_eq!(format_message(&msg), "2026-11-30 12:30 [家人群] 张三: 你好");
+        assert_eq!(
+            format_message(&msg),
+            "[2026-11-30 12:30] [家人群] 张三:\n你好\n#微信 #家人群"
+        );
     }
 
     #[test]
-    fn format_private_message_omits_sender() {
-        // 私聊的 sender 为空串（见 query.rs sender_username）
+    fn format_private_message_uses_contact_as_tag() {
+        // 私聊 sender 为空串（见 query.rs sender_username）
         let msg = json!({
             "time": "2026-11-30 12:31",
             "chat": "张三",
             "sender": "",
-            "content": "好的"
+            "content": "好的",
+            "is_group": false
         });
-        assert_eq!(format_message(&msg), "2026-11-30 12:31 [张三] 好的");
+        assert_eq!(
+            format_message(&msg),
+            "[2026-11-30 12:31] [张三]:\n好的\n#微信 #张三"
+        );
+    }
+
+    /// 群聊必须在首行带发送者，否则看不出群里是谁说的。
+    #[test]
+    fn format_group_keeps_sender_on_head_line() {
+        let msg = json!({
+            "time": "t", "chat": "家人群", "sender": "李四",
+            "content": "x", "is_group": true
+        });
+        let out = format_message(&msg);
+        assert!(out.starts_with("[t] [家人群] 李四:"), "实际: {out}");
+    }
+
+    /// 私聊即便带了 sender 也不显示（对方就是 chat 本身，重复）。
+    #[test]
+    fn format_private_ignores_sender() {
+        let msg = json!({
+            "time": "t", "chat": "张三", "sender": "张三",
+            "content": "x", "is_group": false
+        });
+        let out = format_message(&msg);
+        assert!(out.starts_with("[t] [张三]:"), "实际: {out}");
+        assert!(!out.contains("[张三] 张三"), "私聊不应重复显示对方名字");
+    }
+
+    /// 缺 `is_group` 字段时按私聊处理（更保守：不额外塞 sender）。
+    #[test]
+    fn format_treats_missing_is_group_as_private() {
+        let msg = json!({"time": "t", "chat": "c", "sender": "s", "content": "x"});
+        assert_eq!(format_message(&msg), "[t] [c]:\nx\n#微信 #c");
     }
 
     #[test]
     fn format_tolerates_missing_fields() {
-        assert_eq!(format_message(&json!({})), "[]");
-        assert_eq!(format_message(&json!({"chat": "X"})), "[X]");
+        assert_eq!(format_message(&json!({})), "[]:\n#微信");
+        assert_eq!(format_message(&json!({"chat": "X"})), "[X]:\n#微信 #X");
     }
 
+    /// 没有正文时不留空行，也不留悬空分隔符。
     #[test]
-    fn format_keeps_empty_content_without_dangling_space() {
+    fn format_keeps_empty_content_without_blank_line() {
         let msg = json!({"time": "t", "chat": "c", "content": ""});
-        assert_eq!(format_message(&msg), "t [c]");
+        assert_eq!(format_message(&msg), "[t] [c]:\n#微信 #c");
+    }
+
+    /// 群名里的空格要合并，否则 Telegram 会把一个群名切成两个 hashtag。
+    #[test]
+    fn format_tag_joins_whitespace_in_chat_name() {
+        let msg = json!({"time": "t", "chat": "家人 群  聊", "content": "x"});
+        let out = format_message(&msg);
+        assert!(out.ends_with("#微信 #家人_群_聊"), "实际: {out}");
+    }
+
+    /// 首行始终以冒号结尾，即使没有正文。
+    #[test]
+    fn format_head_always_ends_with_colon() {
+        for content in ["", "x"] {
+            let msg = json!({"time": "t", "chat": "c", "content": content});
+            let first = format_message(&msg).lines().next().unwrap().to_string();
+            assert!(first.ends_with(':'), "首行应以冒号结尾: {first}");
+        }
     }
 
     #[test]
