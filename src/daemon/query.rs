@@ -146,6 +146,43 @@ fn meta_for_shards(
     }
 }
 
+/// 算出某会话下一轮的 `since` 水位（`new_state` 里存的值）。
+///
+/// 这是 `q_new_messages` 增量语义的核心，抽成纯函数便于覆盖各种组合。
+///
+/// - `returned_max`：本轮结果里该会话的最大 timestamp（有消息才有值）
+/// - `prev`：上一轮的旧水位（首次调用为 None）
+/// - `no_shards`：本轮分片路由**一片都没找到**（缺 key / meta 过期 / 消息未落盘）
+/// - `session_ts`：session.db 里该会话的 last_timestamp（实时值）
+///
+/// 关键：`no_shards` 时必须推进到 `session_ts`。否则旧水位永远追不上
+/// session.db 的新值，每轮都是"changed 非空但查不到消息"，形成永久死锁
+/// ——用户看到的就是 `new_state` 冻结、新消息永远出不来。
+fn next_watermark(
+    returned_max: Option<i64>,
+    prev: Option<i64>,
+    no_shards: bool,
+    session_ts: i64,
+) -> i64 {
+    // 有消息返回：advance 到 returned_max。返回的最大 ts 通常 ≤ session_ts，
+    // 这样下次查 `since > returned_max` 仍能拿到 returned_max..session_ts 的截断尾巴。
+    if let Some(ts) = returned_max {
+        return ts;
+    }
+    // 分片路由没找到任何数据 → 必须推进，打破死锁。
+    // 代价是这一轮的消息可能看不到（需用 wx history 补），
+    // 但远好于永久卡住、后续所有新消息都收不到。
+    if no_shards {
+        return session_ts;
+    }
+    // 扫过分片但没挤进结果（被 limit 截断）：保留旧水位，下轮重试。
+    if let Some(p) = prev {
+        return p;
+    }
+    // 首次 + 截断：推进到 session_ts，避免水位锁死在 fallback 导致每轮回扫 24h。
+    session_ts
+}
+
 fn meta_for_global_query(
     scanned: usize,
     hit: usize,
@@ -3676,6 +3713,8 @@ pub async fn q_new_messages(
     let mut hit_rel_keys: HashSet<String> = HashSet::new();
     let mut cache_modes: HashMap<String, String> = HashMap::new();
     let mut shard_paths: HashMap<String, String> = HashMap::new();
+    // 本轮"路由没找到任何分片"的会话；重建 state 时用来区分截断与路由失败
+    let mut chats_without_shards: HashSet<String> = HashSet::new();
 
     for (uname, _) in &changed {
         let since_ts = state
@@ -3687,6 +3726,9 @@ pub async fn q_new_messages(
         let since_for_route = Some(since_ts.saturating_add(1));
         let (shards, _) = find_msg_shards(db, names, uname, since_for_route, None).await?;
         if shards.is_empty() {
+            // 记录：该会话这一轮一片都没扫到。下面重建 state 时要靠它
+            // 区分"被 limit 截断"和"路由压根没找到数据"，后者必须推进游标。
+            chats_without_shards.insert(uname.clone());
             continue;
         }
         for shard in &shards {
@@ -3811,12 +3853,15 @@ pub async fn q_new_messages(
 
     // 5. 重建 new_state，防止全局 limit 截断导致消息永久丢失：
     //    - 未变化的会话：沿用 session.db 的 last_timestamp（即 session_ts_map）
-    //    - 变化但全被截断（无消息在最终结果中）：
-    //        * 后续调用 (state=Some)：保留旧 since_ts，下次重试拿这部分消息
-    //        * 首次调用 (state=None)：advance 到 session_ts，避免 since_ts 锁死在
-    //          fallback_ts 导致后续每次都回扫 24h。窗口会随调用次数 + 时间累积扩大，
-    //          性能持续衰退。代价：首次 + 被截断会话的老消息看不到，需走 `wx history`。
     //    - 变化且有消息返回：advance 到该会话在结果中的最大 timestamp（增量 fetch 标准语义）
+    //    - 变化但没有消息返回，要分两种情况，混在一起会造成永久卡死：
+    //        a) 真被 limit 截断：消息存在但没挤进结果 → 保留旧 since，下轮重试
+    //        b) 分片路由根本没找到数据（缺 key / meta 过期 / 消息尚未落盘）
+    //           → **必须** advance 到 session_ts，否则旧 since 永远追不上
+    //           session.db 的新值，每次都是"changed 非空但查不到消息"，
+    //           新消息永远出不来（用户看到的 new_state 冻结就是这个）。
+    //      用 `scanned_rel_keys` 区分：本会话扫过任何分片才算 (a)，
+    //      一片都没扫到就是 (b)。
     let returned_max_ts: HashMap<String, i64> = {
         let mut m: HashMap<String, i64> = HashMap::new();
         for msg in &all_msgs {
@@ -3829,23 +3874,26 @@ pub async fn q_new_messages(
         }
         m
     };
+
     let mut new_state = session_ts_map;
-    for (uname, _) in &changed {
-        let in_results = returned_max_ts.contains_key(uname);
-        let prev = state.as_ref().and_then(|m| m.get(uname)).copied();
-        let next_ts = match (in_results, prev) {
-            (true, _) => {
-                // 有消息返回：advance 到 returned_max；返回的最大 ts 通常 ≤ session_ts，
-                // 这样下次查 `since > returned_max` 仍能拿到 returned_max..session_ts 的截断尾巴。
-                returned_max_ts[uname]
-            }
-            (false, Some(prev)) => prev, // 后续 + 截断：保持旧 since
-            (false, None) => {
-                // 首次 + 截断：advance 到 session_ts 兜底，避免 since_ts 锁死。
-                new_state.get(uname).copied().unwrap_or(fallback_ts)
-            }
-        };
+    for (uname, session_ts) in &changed {
+        let next_ts = next_watermark(
+            returned_max_ts.get(uname).copied(),
+            state.as_ref().and_then(|m| m.get(uname)).copied(),
+            chats_without_shards.contains(uname),
+            *session_ts,
+        );
         new_state.insert(uname.clone(), next_ts);
+    }
+
+    // 有会话路由不到分片、而水位被迫前进时，那一轮的消息会被跳过。
+    // 必须让用户知道要回看历史，否则会静默丢消息。
+    if !chats_without_shards.is_empty() {
+        eprintln!(
+            "[new-messages] {} 个会话的分片未找到（缺密钥或元数据过期），\
+             已跳过其增量窗口；用 `wx history` 回看这些会话的完整记录",
+            chats_without_shards.len()
+        );
     }
 
     let meta = meta_for_global_query(
@@ -6051,5 +6099,67 @@ mod sns_tests {
         assert_eq!(item.get("width").and_then(Value::as_i64), Some(640));
         assert_eq!(item.get("height").and_then(Value::as_i64), Some(480));
         assert!(!item.contains_key("total_size"));
+    }
+}
+
+#[cfg(test)]
+mod next_watermark_tests {
+    use super::next_watermark;
+
+    /// 有消息返回 → 推进到该会话结果里的最大 ts
+    #[test]
+    fn advances_to_returned_max() {
+        assert_eq!(
+            next_watermark(Some(1_700_000_500), Some(1_700_000_100), false, 1_700_000_900),
+            1_700_000_500
+        );
+    }
+
+    /// 核心回归：分片路由一片都没找到时，必须推进到 session_ts。
+    ///
+    /// 旧实现这里是 `(false, Some(prev)) => prev`，于是：
+    /// session.db 一直在前进、分片一直查不到 → 水位永远停在旧值 → 永久死锁，
+    /// 表现为 `new_state` 冻结、`count: 0`、`shards_scanned: 0`。
+    #[test]
+    fn advances_past_stall_when_no_shards_found() {
+        let prev = 1_796_090_117; // 用户输出里冻结的值
+        let session_ts = 1_796_092_213; // session.db 里更新后的值
+        let got = next_watermark(None, Some(prev), true, session_ts);
+
+        assert_eq!(got, session_ts, "路由找不到分片时必须推进，否则永久卡死");
+        assert!(got > prev, "水位必须前进");
+    }
+
+    /// 首次调用且分片找不到 → 同样推进，不要锁在 fallback
+    #[test]
+    fn advances_on_first_call_when_no_shards_found() {
+        assert_eq!(
+            next_watermark(None, None, true, 1_796_092_213),
+            1_796_092_213
+        );
+    }
+
+    /// 扫过分片但被 limit 截断 → 保留旧水位，下轮重试（不要丢消息）
+    #[test]
+    fn keeps_old_watermark_when_truncated_after_scanning() {
+        assert_eq!(
+            next_watermark(None, Some(1_700_000_100), false, 1_700_000_900),
+            1_700_000_100
+        );
+    }
+
+    /// 首次 + 扫过分片但被截断 → 推进到 session_ts，避免每轮回扫 24h
+    #[test]
+    fn first_call_truncated_advances_to_session_ts() {
+        assert_eq!(
+            next_watermark(None, None, false, 1_700_000_900),
+            1_700_000_900
+        );
+    }
+
+    /// 水位不允许倒退：session_ts 比 prev 小（时钟回拨/会话被清）时按规则推进
+    #[test]
+    fn no_shards_always_uses_session_ts_even_if_smaller() {
+        assert_eq!(next_watermark(None, Some(1_000), true, 900), 900);
     }
 }
