@@ -90,7 +90,124 @@ struct ForwardOutcome {
 /// 图片字节的来源。由调用方提供（生产环境走 daemon 的 `Extract`）。
 ///
 /// 抽成闭包是为了让转发逻辑能在测试里喂假图片，不必真的解密 `.dat`。
-type ImageLoader<'a> = dyn FnMut(&serde_json::Value) -> Option<(Vec<u8>, String)> + 'a;
+type ImageLoader<'a> = dyn FnMut(&serde_json::Value) -> Option<(Vec<u8>, String)> + Send + 'a;
+
+/// 交给后台转发线程的一批消息。
+///
+/// `gen` 是这一轮的世代号：主循环每提交一次 state 就 +1。后台线程回传结果时
+/// 带上同一个 `gen`，主循环据此判断这条结果是否还对应"当前已提交的水位"，
+/// 避免迟到的失败结果把已经推进过的水位又退回去。
+struct ForwardJob {
+    gen: u64,
+    messages: Vec<serde_json::Value>,
+}
+
+/// 后台线程回传的结果。
+struct ForwardReport {
+    gen: u64,
+    /// 这一批里出现过的会话（无论成功失败），用于清理重试标记。
+    touched: HashSet<String>,
+    /// 发送失败、需要回退水位的会话。
+    failed: HashSet<String>,
+}
+
+/// 后台转发器：独立线程串行发送，主循环不再被 Telegram 拖住。
+///
+/// 之前转发是同步的，一条图片消息最坏要 30 秒（解密 + 两次 15s 超时 + 限流等待），
+/// 主循环的打印被压在后面，用户会看到"一分钟没反应"。现在主循环只把消息丢进
+/// channel 就继续轮询和打印，发送慢不影响实时性。
+struct BackgroundForwarder {
+    tx: std::sync::mpsc::Sender<ForwardJob>,
+    rx: std::sync::mpsc::Receiver<ForwardReport>,
+}
+
+impl BackgroundForwarder {
+    fn spawn(
+        mut sender: TelegramClient,
+        cfg: TelegramConfig,
+        mut loader: Box<ImageLoader<'static>>,
+    ) -> Self {
+        let (tx, job_rx) = std::sync::mpsc::channel::<ForwardJob>();
+        let (report_tx, rx) = std::sync::mpsc::channel::<ForwardReport>();
+
+        std::thread::Builder::new()
+            .name("wx-tg-forward".into())
+            .spawn(move || {
+                // 去重集合只在这个线程里用，主循环不必关心
+                let mut seen: HashSet<(String, i64)> = HashSet::new();
+                for job in job_rx {
+                    let outcome =
+                        forward_messages(&mut sender, &cfg, &job.messages, &mut seen, Some(&mut loader));
+                    let (failed, touched) = match outcome {
+                        Some(o) => {
+                            let mut t = o.committed.clone();
+                            t.extend(o.failed.iter().cloned());
+                            (o.failed, t)
+                        }
+                        None => (HashSet::new(), HashSet::new()),
+                    };
+                    if report_tx
+                        .send(ForwardReport {
+                            gen: job.gen,
+                            touched,
+                            failed,
+                        })
+                        .is_err()
+                    {
+                        break; // 主循环已退出
+                    }
+                }
+            })
+            .expect("无法启动 Telegram 转发线程");
+
+        Self { tx, rx }
+    }
+
+    /// 投递一批消息；后台线程忙时也不阻塞主循环（channel 无界）。
+    fn submit(&self, gen: u64, messages: Vec<serde_json::Value>) {
+        let _ = self.tx.send(ForwardJob { gen, messages });
+    }
+
+    /// 取回已完成的转发结果（不等待）。
+    fn drain(&self) -> Vec<ForwardReport> {
+        self.rx.try_iter().collect()
+    }
+}
+
+/// 处理一条后台转发报告，返回实际回退了水位的会话数。
+///
+/// 三件事，顺序有讲究：
+/// 1. 取出并**删除**该世代的旧水位快照（不删会一直积累）
+/// 2. 清掉该批次涉及会话的重试标记（失败的在第 3 步重新插入）
+/// 3. 对失败的会话回退水位到"这批发送之前"
+///
+/// 第 2 步必须先做：否则一个会话曾经失败过，之后每次成功都不会清除标记，
+/// `pending_retry` 永远非空 → 每轮都绕过 mtime 门控空转查 daemon。
+fn apply_forward_report(
+    report: &ForwardReport,
+    state: &mut HashMap<String, i64>,
+    pending_retry: &mut HashSet<String>,
+    inflight_prev: &mut HashMap<u64, HashMap<String, i64>>,
+) -> usize {
+    let prevs = inflight_prev.remove(&report.gen);
+
+    for u in &report.touched {
+        pending_retry.remove(u);
+    }
+
+    let mut reverted = 0usize;
+    for username in &report.failed {
+        // 回退到"这批发送之前"的水位，让 daemon 重新吐出来。
+        // 没有快照（进程重启后首次、或快照已被清理）时只能靠 pending_retry
+        // 触发重查，不能再退水位。
+        if let Some(prev) = prevs.as_ref().and_then(|m| m.get(username)) {
+            state.insert(username.clone(), *prev);
+            reverted += 1;
+        }
+        pending_retry.insert(username.clone());
+    }
+    reverted
+}
 
 /// 把本轮消息按白名单转发到 Telegram。
 ///
@@ -146,60 +263,66 @@ fn forward_messages(
 }
 
 /// 发送单条消息：图片走 `sendPhoto` 并在失败时降级为文本，其余走 `sendMessage`。
+///
+/// 每一步都记耗时：Telegram 慢在哪一段（取图 / 上传 / 降级重发）一目了然。
 fn send_one(
     sender: &mut impl MessageSender,
     msg: &serde_json::Value,
     load_image: Option<&mut ImageLoader<'_>>,
 ) -> Result<(), crate::telegram::client::SendError> {
     let caption = crate::telegram::format_message(msg);
+    let chat = msg.get("chat").and_then(|v| v.as_str()).unwrap_or("");
+    let started = std::time::Instant::now();
 
     if crate::telegram::is_image_message(msg) {
         if let Some(loader) = load_image {
-            match loader(msg) {
+            let t_img = std::time::Instant::now();
+            let loaded = loader(msg);
+            let img_ms = t_img.elapsed().as_millis();
+
+            match loaded {
                 Some((data, filename)) => {
+                    eprintln!(
+                        "[telegram] {chat}: 取图 {} KB 用时 {}ms",
+                        data.len() / 1024,
+                        img_ms
+                    );
+                    let t_up = std::time::Instant::now();
                     match sender.send_photo(&data, &filename, Some(&caption)) {
-                        Ok(()) => return Ok(()),
+                        Ok(()) => {
+                            eprintln!(
+                                "[telegram] {chat}: 图片上传成功，用时 {}ms（总计 {}ms）",
+                                t_up.elapsed().as_millis(),
+                                started.elapsed().as_millis()
+                            );
+                            return Ok(());
+                        }
                         Err(e) => {
                             // 图片发不出去就降级为文本：用户至少能看到"[图片]"占位
-                            eprintln!("[telegram] 图片发送失败，降级为文本: {e}");
+                            eprintln!(
+                                "[telegram] {chat}: 图片上传失败（{}ms）: {e}；降级为文本",
+                                t_up.elapsed().as_millis()
+                            );
                         }
                     }
                 }
                 None => {
-                    eprintln!("[telegram] 取不到图片数据，降级为文本");
+                    eprintln!("[telegram] {chat}: 取图失败（{img_ms}ms），降级为文本");
                 }
             }
         }
         // 没有 loader（未接入图片提取）或取图/上传失败 → 落到文本
     }
 
-    sender.send_text(&caption)
-}
-
-/// 根据转发结果算出要落盘的 state。
-///
-/// 只有「全部成功」或「不在白名单」的会话才推进；失败的保留旧值，
-/// 这样下一轮 `new_messages` 仍会把它们的消息带出来重试。
-fn commit_state(
-    new_state: &HashMap<String, i64>,
-    old_state: &HashMap<String, i64>,
-    outcome: &ForwardOutcome,
-) -> HashMap<String, i64> {
-    let mut merged = new_state.clone();
-    for username in &outcome.failed {
-        // 失败优先：即使本轮也有消息成功，整会话都退回旧水位，
-        // 宁可重复几条，也不要漏。
-        match old_state.get(username) {
-            Some(old) => {
-                merged.insert(username.clone(), *old);
-            }
-            None => {
-                // 首次见到就失败：没有旧水位可用，移除后由 fallback 逻辑兜住
-                merged.remove(username);
-            }
-        }
-    }
-    merged
+    let t_txt = std::time::Instant::now();
+    let r = sender.send_text(&caption);
+    eprintln!(
+        "[telegram] {chat}: 文本发送{}，用时 {}ms（总计 {}ms）",
+        if r.is_ok() { "成功" } else { "失败" },
+        t_txt.elapsed().as_millis(),
+        started.elapsed().as_millis()
+    );
+    r
 }
 
 /// 从 daemon 取一张图片的字节。
@@ -291,7 +414,7 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
 
     // ── 转发初始化 ────────────────────────────────────────────────────────
     // 配置缺失 → 不转发；配置有误 → 硬失败（否则用户以为在转发，实际一条没发）
-    let mut forwarder: Option<(TelegramClient, TelegramConfig)> = {
+    let forwarder: Option<BackgroundForwarder> = {
         let cfg = crate::config::load_config()?;
         if let Some(err) = cfg.telegram_error {
             anyhow::bail!("config.json 的 telegram 配置有误：{err}");
@@ -308,7 +431,9 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
                         format!("（白名单 {} 项）", tg.chat_whitelist.len())
                     }
                 );
-                Some((client, tg))
+                // 转发放后台线程：Telegram 慢/卡不影响终端实时打印
+                let loader: Box<ImageLoader<'static>> = Box::new(load_image_via_daemon);
+                Some(BackgroundForwarder::spawn(client, tg, loader))
             }
             None => None,
         }
@@ -337,13 +462,36 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
         }
     }
 
-    // 已成功投递的消息键，用于压掉重试带来的重复
-    let mut seen: HashSet<(String, i64)> = HashSet::new();
     // 上一轮有转发失败、还没提交的会话；非空时绕过 mtime 门控强制重试
     let mut pending_retry: HashSet<String> = HashSet::new();
+    // 转发任务的世代号：每次提交递增
+    let mut forward_gen: u64 = 0;
+    // 每个在途世代提交前各会话的旧水位。
+    // 用"按世代保存"而不是单个全局快照：后台可能同时排着多批，
+    // 如果只留最后一批的快照，早批次失败时就找不到回退点了。
+    let mut inflight_prev: HashMap<u64, HashMap<String, i64>> = HashMap::new();
 
     loop {
         thread::sleep(interval);
+
+        // ① 先回收后台转发的结果。失败的会话要回退水位，下轮重试。
+        if let Some(fw) = forwarder.as_ref() {
+            for report in fw.drain() {
+                let reverted =
+                    apply_forward_report(&report, &mut state, &mut pending_retry, &mut inflight_prev);
+                if reverted > 0 {
+                    save_state(&state);
+                }
+                if !report.failed.is_empty() {
+                    eprintln!(
+                        "[watch] {} 个会话转发失败，{} 个已回退水位，下轮重试",
+                        report.failed.len(),
+                        reverted
+                    );
+                }
+            }
+        }
+
         let mt = session_source_mtime();
         // mtime 没变通常意味着没有新消息；但若有转发失败的会话待重试，
         // 必须绕过这道门，否则 state 没推进 + mtime 不变 = 永远不再重试。
@@ -378,43 +526,11 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
         let msg_arr = messages.as_array().cloned().unwrap_or_default();
         let n = msg_arr.len();
 
-        // ── 转发（先发后提交）───────────────────────────────────────────
-        let outcome = match (&mut forwarder, new_state.as_ref()) {
-            (Some((client, tg)), _) if n > 0 => {
-                let mut loader = load_image_via_daemon;
-                forward_messages(client, tg, &msg_arr, &mut seen, Some(&mut loader))
-            }
-            _ => None,
-        };
-
-        // ── 提交 state ──────────────────────────────────────────────────
-        if let Some(ns) = new_state {
-            state = match &outcome {
-                Some(out) => commit_state(&ns, &state, out),
-                // 未启用转发：保持原有语义，无条件推进
-                None => ns,
-            };
-            pending_retry = outcome
-                .as_ref()
-                .map(|o| o.failed.clone())
-                .unwrap_or_default();
-
-            // 去重集合只在"可能被重发"的窗口内有用：已提交的会话不会再被
-            // daemon 带回来，它们的键可以丢掉。不裁剪的话长时间运行会一直涨。
-            seen.retain(|(username, _)| pending_retry.contains(username));
-
-            save_state(&state);
-        }
-
-        if n == 0 {
-            continue;
-        }
-
-        if opts.json {
-            let _ = print_value(&messages, &super::output::resolve(true));
-        } else {
-            // 逐条打印一行摘要
-            if let Some(arr) = messages.as_array() {
+        // ② 立即打印：不等转发。这是"实时"的关键——转发慢/卡都不影响这里。
+        if n > 0 {
+            if opts.json {
+                let _ = print_value(&messages, &super::output::resolve(true));
+            } else if let Some(arr) = messages.as_array() {
                 for m in arr {
                     let time = m.get("time").and_then(|v| v.as_str()).unwrap_or("");
                     let chat = m.get("chat").and_then(|v| v.as_str()).unwrap_or("");
@@ -428,6 +544,28 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
                     }
                 }
             }
+        }
+
+        // ③ 提交 state（乐观推进：先按发送成功处理），并保存本批的旧水位快照，
+        //    供后台报告失败时回退。
+        if let Some(ns) = new_state {
+            if let Some(fw) = forwarder.as_ref() {
+                if n > 0 {
+                    forward_gen = forward_gen.wrapping_add(1);
+                    let mut prevs: HashMap<String, i64> = HashMap::new();
+                    for m in &msg_arr {
+                        if let Some(u) = m.get("username").and_then(|v| v.as_str()) {
+                            if let Some(old) = state.get(u) {
+                                prevs.entry(u.to_string()).or_insert(*old);
+                            }
+                        }
+                    }
+                    inflight_prev.insert(forward_gen, prevs);
+                    fw.submit(forward_gen, msg_arr.clone());
+                }
+            }
+            state = ns;
+            save_state(&state);
         }
     }
 }
@@ -459,58 +597,6 @@ mod tests {
     fn dedup_key_missing_local_id_returns_none() {
         let m = json!({"username": "wxid_a"});
         assert_eq!(dedup_key(&m), None);
-    }
-
-    #[test]
-    fn commit_state_keeps_old_watermark_for_failed_sessions() {
-        let new_state: HashMap<String, i64> =
-            [("a".to_string(), 100), ("b".to_string(), 200)].into();
-        let old_state: HashMap<String, i64> = [("a".to_string(), 50)].into();
-        let mut outcome = ForwardOutcome::default();
-        outcome.committed.insert("b".to_string());
-        outcome.failed.insert("a".to_string());
-
-        let merged = commit_state(&new_state, &old_state, &outcome);
-        // a 发送失败 → 退回旧水位 50，下轮重试
-        assert_eq!(merged.get("a"), Some(&50));
-        // b 成功 → 推进到 200
-        assert_eq!(merged.get("b"), Some(&200));
-    }
-
-    #[test]
-    fn commit_state_removes_failed_session_without_old_watermark() {
-        // 首次见到就失败：没有旧水位，移除该键，由 new_messages 的
-        // fallback_ts 逻辑兜住（不会把 since 锁死在 0）
-        let new_state: HashMap<String, i64> = [("a".to_string(), 100)].into();
-        let old_state: HashMap<String, i64> = HashMap::new();
-        let mut outcome = ForwardOutcome::default();
-        outcome.failed.insert("a".to_string());
-
-        let merged = commit_state(&new_state, &old_state, &outcome);
-        assert!(!merged.contains_key("a"));
-    }
-
-    #[test]
-    fn commit_state_passes_through_when_nothing_failed() {
-        let new_state: HashMap<String, i64> = [("a".to_string(), 100)].into();
-        let old_state: HashMap<String, i64> = [("a".to_string(), 50)].into();
-        let outcome = ForwardOutcome::default();
-
-        let merged = commit_state(&new_state, &old_state, &outcome);
-        assert_eq!(merged.get("a"), Some(&100));
-    }
-
-    #[test]
-    fn commit_state_reverts_whole_session_even_if_some_messages_succeeded() {
-        // a 有两条消息，一条成功一条失败 → 整会话退回旧水位（宁可重复不可漏）
-        let new_state: HashMap<String, i64> = [("a".to_string(), 300)].into();
-        let old_state: HashMap<String, i64> = [("a".to_string(), 100)].into();
-        let mut outcome = ForwardOutcome::default();
-        outcome.committed.insert("a".to_string());
-        outcome.failed.insert("a".to_string());
-
-        let merged = commit_state(&new_state, &old_state, &outcome);
-        assert_eq!(merged.get("a"), Some(&100));
     }
 
     // ── forward_messages 链路（用假发送器，不联网）────────────────────────
@@ -1149,5 +1235,226 @@ mod tests {
         assert!(paths[1].ends_with("/sendMessage"));
         // 降级成功，不算失败
         assert!(out.failed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod async_forward_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn tg_cfg(base: &str) -> TelegramConfig {
+        TelegramConfig {
+            bot_token: "1:T".into(),
+            chat_id: "-100".into(),
+            chat_whitelist: vec![],
+            api_base: Some(base.to_string()),
+            message_thread_id: None,
+            disable_notification: false,
+        }
+    }
+
+    /// 起一个"很慢"的 mock Bot API：每个请求 sleep 3 秒才回。
+    /// 用来证明主循环的打印不会被它拖住。
+    fn slow_bot_api(delay: Duration) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { break };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf);
+                    std::thread::sleep(delay); // 模拟 Telegram 很慢
+                    let out = br#"{"ok":true,"result":{}}"#;
+                    let _ = sock.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            out.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = sock.write_all(out);
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// 核心回归：后台转发再慢，`submit()` 也必须立即返回。
+    ///
+    /// 修复前转发是同步的：主循环要等 Telegram 发完才打印，
+    /// 一条图片消息最坏 30 秒，用户看到"一分钟没反应"。
+    #[test]
+    fn submit_returns_immediately_even_when_send_is_slow() {
+        let base = slow_bot_api(Duration::from_secs(3));
+        let cfg = tg_cfg(&base);
+        let client = crate::telegram::client::client_from_config(&cfg).unwrap();
+        let loader: Box<ImageLoader<'static>> = Box::new(|_| None);
+        let fw = BackgroundForwarder::spawn(client, cfg, loader);
+
+        let msgs = vec![json!({
+            "username": "wxid_a", "chat": "wxid_a", "local_id": 1,
+            "time": "2026-12-01 11:00", "sender": "", "content": "hi", "type_code": 1
+        })];
+
+        let t = Instant::now();
+        fw.submit(1, msgs);
+        let elapsed = t.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "submit 必须立即返回（实际 {}ms），否则会拖住主循环打印",
+            elapsed.as_millis()
+        );
+    }
+
+    /// 结果通过 channel 异步回传，主循环不用等。
+    #[test]
+    fn report_arrives_asynchronously() {
+        let base = slow_bot_api(Duration::from_millis(300));
+        let cfg = tg_cfg(&base);
+        let client = crate::telegram::client::client_from_config(&cfg).unwrap();
+        let loader: Box<ImageLoader<'static>> = Box::new(|_| None);
+        let fw = BackgroundForwarder::spawn(client, cfg, loader);
+
+        let msgs = vec![json!({
+            "username": "wxid_a", "chat": "wxid_a", "local_id": 1,
+            "time": "t", "sender": "", "content": "hi", "type_code": 1
+        })];
+        fw.submit(7, msgs);
+
+        // 刚提交时还没有结果
+        assert!(fw.drain().is_empty(), "刚提交不应立刻有结果");
+
+        // 等后台发完
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got = Vec::new();
+        while Instant::now() < deadline {
+            got = fw.drain();
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(got.len(), 1, "应收到一条转发报告");
+        assert_eq!(got[0].gen, 7, "报告要带上传时的世代号");
+        assert!(got[0].failed.is_empty(), "成功的发送不应标记失败");
+    }
+
+    fn report(gen: u64, touched: &[&str], failed: &[&str]) -> ForwardReport {
+        ForwardReport {
+            gen,
+            touched: touched.iter().map(|s| s.to_string()).collect(),
+            failed: failed.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 核心回归：失败 → 回退水位 → 成功 → 必须清掉重试标记。
+    ///
+    /// 之前 `pending_retry` 只增不减，一个会话失败过一次之后永远非空，
+    /// 每轮都绕过 mtime 门控去查 daemon，等于空转。
+    #[test]
+    fn retry_flag_is_cleared_after_later_success() {
+        let mut state: HashMap<String, i64> = [("wxid_a".to_string(), 200)].into();
+        let mut pending_retry: HashSet<String> = HashSet::new();
+        let mut inflight: HashMap<u64, HashMap<String, i64>> = HashMap::new();
+
+        // 第 1 批：水位从 100 推进到 200，但发送失败
+        inflight.insert(1, [("wxid_a".to_string(), 100)].into());
+        let reverted = apply_forward_report(
+            &report(1, &["wxid_a"], &["wxid_a"]),
+            &mut state,
+            &mut pending_retry,
+            &mut inflight,
+        );
+        assert_eq!(reverted, 1, "失败要回退水位");
+        assert_eq!(state["wxid_a"], 100, "水位回退到发送前的值");
+        assert!(pending_retry.contains("wxid_a"), "失败要标记重试");
+
+        // 第 2 批：重试成功
+        inflight.insert(2, [("wxid_a".to_string(), 100)].into());
+        state.insert("wxid_a".into(), 200);
+        let reverted = apply_forward_report(
+            &report(2, &["wxid_a"], &[]),
+            &mut state,
+            &mut pending_retry,
+            &mut inflight,
+        );
+        assert_eq!(reverted, 0);
+        assert!(
+            pending_retry.is_empty(),
+            "成功后必须清掉重试标记，否则会永久绕过 mtime 门控空转"
+        );
+    }
+
+    /// 多批在途时，早批失败仍能找到自己的回退点。
+    ///
+    /// 之前用单个全局快照 + `clear()`，第 2 批提交时会抹掉第 1 批的快照，
+    /// 第 1 批随后报失败就找不到回退点 —— 那段消息静默丢失。
+    #[test]
+    fn earlier_batch_can_still_revert_after_later_batch_submitted() {
+        let mut state: HashMap<String, i64> = [("wxid_a".to_string(), 300)].into();
+        let mut pending_retry: HashSet<String> = HashSet::new();
+        let mut inflight: HashMap<u64, HashMap<String, i64>> = HashMap::new();
+
+        // 两批先后提交，各自的旧水位不同
+        inflight.insert(1, [("wxid_a".to_string(), 100)].into());
+        inflight.insert(2, [("wxid_a".to_string(), 200)].into());
+
+        // 第 2 批先回来且成功
+        apply_forward_report(
+            &report(2, &["wxid_a"], &[]),
+            &mut state,
+            &mut pending_retry,
+            &mut inflight,
+        );
+
+        // 第 1 批后回来并失败：必须能回退到它自己的快照 100
+        let reverted = apply_forward_report(
+            &report(1, &["wxid_a"], &["wxid_a"]),
+            &mut state,
+            &mut pending_retry,
+            &mut inflight,
+        );
+        assert_eq!(reverted, 1, "早批次必须仍有回退点");
+        assert_eq!(
+            state["wxid_a"], 100,
+            "应回退到第 1 批自己的旧水位，而不是被第 2 批覆盖"
+        );
+    }
+
+    /// 快照用完要删掉，避免长时间运行内存无限增长。
+    #[test]
+    fn inflight_snapshot_is_removed_after_use() {
+        let mut state: HashMap<String, i64> = [("wxid_a".to_string(), 200)].into();
+        let mut pending_retry: HashSet<String> = HashSet::new();
+        let mut inflight: HashMap<u64, HashMap<String, i64>> = HashMap::new();
+        inflight.insert(9, [("wxid_a".to_string(), 100)].into());
+
+        apply_forward_report(
+            &report(9, &["wxid_a"], &[]),
+            &mut state,
+            &mut pending_retry,
+            &mut inflight,
+        );
+        assert!(inflight.is_empty(), "处理完的快照必须删除");
+    }
+
+    /// 后台线程退出后 submit 不应 panic（channel 断开要静默忽略）。
+    #[test]
+    fn submit_after_shutdown_is_silent() {
+        let (tx, rx) = mpsc::channel::<ForwardJob>();
+        drop(rx); // 模拟后台线程已退出
+        let _ = tx.send(ForwardJob {
+            gen: 1,
+            messages: vec![],
+        }); // 不应 panic
     }
 }

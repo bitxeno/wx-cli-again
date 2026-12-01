@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn table_bounds_do_not_poison_other_talkers() {
         let mut meta = ShardMetaFile::default();
-        let path = PathBuf::from("/tmp/nonexistent-for-meta-test");
+        let _path = PathBuf::from("/tmp/nonexistent-for-meta-test");
         record_open(
             &mut meta,
             "message/message_0.db",
