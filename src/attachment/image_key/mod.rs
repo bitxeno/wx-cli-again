@@ -5,7 +5,7 @@
 //!   + brute-force fallback（`md5(str(uin))[:4] == wxid_suffix` 枚举 2^24）
 //! - Windows：扫 `Weixin.exe` 内存，匹配 `[a-zA-Z0-9]{32}` 候选，按已知 AES ciphertext-block
 //!   反验（`find_image_key.py` / `find_image_key.c` 已写实）
-//! - Linux：上游空白；当前不实现，遇到 V2 .dat 返回 unsupported 错误
+//! - Linux：先从 `kvcomm` 文件名推导并校验；没有匹配项时扫描 WeChat 可写内存
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -59,7 +59,7 @@ pub fn default_provider() -> Option<Box<dyn ImageKeyProvider + Send + Sync>> {
     }
     #[cfg(target_os = "linux")]
     {
-        return Some(Box::new(linux::LinuxImageKeyProvider));
+        return Some(Box::new(linux::LinuxImageKeyProvider::from_current_config()));
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -303,7 +303,56 @@ fn decrypt_template_block(aes_key: &[u8; 16], ciphertext: &[u8; 16]) -> Option<&
     cipher.decrypt_block(&mut block);
     let block: [u8; 16] = block.as_slice().try_into().ok()?;
     let format = detect_image_format(&block);
-    (format != "bin").then_some(format)
+    valid_image_key_block(&block, format).then_some(format)
+}
+
+fn valid_image_key_block(block: &[u8; 16], format: &str) -> bool {
+    match format {
+        "jpg" => {
+            let marker = block[3];
+            let segment_len = u16::from_be_bytes([block[4], block[5]]);
+            match marker {
+                0xE0..=0xEF => {
+                    segment_len >= 2 && block[6..10].iter().all(u8::is_ascii_alphanumeric)
+                }
+                0xDB => segment_len >= 67 && block[6] & 0xEC == 0,
+                _ => false,
+            }
+        }
+        "png" => block == b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR",
+        "gif" => block.starts_with(b"GIF87a") || block.starts_with(b"GIF89a"),
+        "webp" => {
+            block[8..12] == *b"WEBP"
+                && matches!(&block[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+        }
+        "hevc" => block.starts_with(b"wxgf"),
+        // `BM` alone is common in random plaintext (1/65536 candidates). Validate
+        // the BITMAPFILEHEADER fields so a memory scan cannot accept that collision.
+        "bmp" => valid_bmp_header(block),
+        "tif" => valid_tiff_header(block),
+        _ => false,
+    }
+}
+
+fn valid_bmp_header(block: &[u8; 16]) -> bool {
+    if &block[..2] != b"BM" || block[6..10].iter().any(|byte| *byte != 0) {
+        return false;
+    }
+    let file_size = u32::from_le_bytes(block[2..6].try_into().unwrap());
+    let pixel_offset = u32::from_le_bytes(block[10..14].try_into().unwrap());
+    // The smallest common DIB header is 12 bytes, following the 14-byte file header.
+    file_size >= 26 && pixel_offset >= 14 && pixel_offset <= file_size
+}
+
+fn valid_tiff_header(block: &[u8; 16]) -> bool {
+    let offset = if block.starts_with(b"II\x2a\0") {
+        u32::from_le_bytes(block[4..8].try_into().unwrap())
+    } else if block.starts_with(b"MM\0\x2a") {
+        u32::from_be_bytes(block[4..8].try_into().unwrap())
+    } else {
+        return false;
+    };
+    offset >= 8
 }
 
 fn regex16() -> &'static Regex {
@@ -318,7 +367,7 @@ fn regex32() -> &'static Regex {
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii_alnum_candidates, normalize_wxid, same_wxid};
+    use super::{ascii_alnum_candidates, normalize_wxid, same_wxid, verify_aes_key};
 
     #[test]
     fn regex_candidates_respect_boundaries() {
@@ -338,5 +387,45 @@ mod tests {
         assert_eq!(normalize_wxid("wxid_abc_def"), "wxid_abc");
         assert_eq!(normalize_wxid("your_wxid_a1b2"), "your_wxid");
         assert!(same_wxid("your_wxid_a1b2", "your_wxid"));
+    }
+
+    #[test]
+    fn image_key_verification_rejects_bmp_signature_collisions() {
+        use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+
+        let key = *b"0123456789abcdef";
+        let cipher = aes::Aes128::new((&key).into());
+        let mut invalid = GenericArray::clone_from_slice(b"BMnot-a-bmp-head");
+        cipher.encrypt_block(&mut invalid);
+        let invalid_template = [<[u8; 16]>::try_from(invalid.as_slice()).unwrap()];
+        assert!(!verify_aes_key(&key, &invalid_template));
+
+        let mut valid = [0u8; 16];
+        valid[..2].copy_from_slice(b"BM");
+        valid[2..6].copy_from_slice(&1024u32.to_le_bytes());
+        valid[10..14].copy_from_slice(&54u32.to_le_bytes());
+        let mut valid = GenericArray::clone_from_slice(&valid);
+        cipher.encrypt_block(&mut valid);
+        let valid_template = [<[u8; 16]>::try_from(valid.as_slice()).unwrap()];
+        assert!(verify_aes_key(&key, &valid_template));
+    }
+
+    #[test]
+    fn image_key_verification_checks_jpeg_structure_not_only_magic() {
+        use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+
+        let key = *b"0123456789abcdef";
+        let cipher = aes::Aes128::new((&key).into());
+        let valid = *b"\xff\xd8\xff\xe0\x00\x10JFIF\0\x01\x01\0\0\x01";
+        let mut valid = GenericArray::clone_from_slice(&valid);
+        cipher.encrypt_block(&mut valid);
+        let valid_template = [<[u8; 16]>::try_from(valid.as_slice()).unwrap()];
+        assert!(verify_aes_key(&key, &valid_template));
+
+        let invalid = *b"\xff\xd8\xff\xe0\0\x10\0\x01\x02\x03\x04\x05\x06\x07\x08\x09";
+        let mut invalid = GenericArray::clone_from_slice(&invalid);
+        cipher.encrypt_block(&mut invalid);
+        let invalid_template = [<[u8; 16]>::try_from(invalid.as_slice()).unwrap()];
+        assert!(!verify_aes_key(&key, &invalid_template));
     }
 }

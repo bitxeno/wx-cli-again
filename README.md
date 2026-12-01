@@ -371,7 +371,7 @@ wx extract <attachment_id> -o /tmp/x.jpg --overwrite
 V2 image key 提取：
 - **macOS**：`kvcomm` cache（`key_<uin>_*.statistic` 文件名取 uin → `md5(str(uin) + wxid)[:16]`）+ brute-force fallback（`md5(str(uin))[:4] == wxid_suffix` 枚举 2^24）；xor_key = `uin & 0xff`，**不是硬编码 0x88**
 - **Windows**：扫 `Weixin.exe` 内存匹配 `[A-Za-z0-9]{32|16}` 候选，按 V2 template ciphertext-block 反验
-- **Linux**：上游空白，遇到 V2 .dat 会报 unsupported
+- **Linux**：先用 `~/.xwechat/net*/kvcomm` 文件名中的 code 和账号 wxid 推导 key，并以 V2 模板校验；没有匹配项时扫描 WeChat 主进程的私有可读写映射。内存扫描需要 WeChat 运行且当前用户有权读取进程
 
 ### 联系人 & 群组
 

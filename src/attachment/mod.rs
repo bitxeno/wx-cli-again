@@ -9,15 +9,9 @@
 //! - `attachment_id`：跨 IPC / CLI 的不透明 ID（base64url(json)）
 //! - `resolver`：从 `attachment_id` 反查 message_resource.db，定位本地 .dat
 //! - `decoder`：根据文件 magic 分发到具体解码器（V1 / V2 等）
-//! - `image_key`：V2 image AES key 提取（macOS / Windows）
+//! - `image_key`：V2 image AES key 提取（macOS / Windows / Linux）
 //!
-//! V2 / image_key 模块由 codex 落地，先放空 stub 以便 V1 / resolver / CLI 不被 block。
-
-// 此模块由分多个 PR/commit 增量启用：
-// 1) 先落 attachment_id / decoder / resolver / image_key 骨架（本 commit）
-// 2) IPC + CLI + daemon route 把它们串起来（后续 commit）
-// 3) image_key 平台实现（codex 后续 commit）
-// 在 step 1 完成、step 2 未到时，大量公开 API 仍未被引用，#[allow(dead_code)] 抑制噪音
+// 附件链路目前按平台提供 V2 key 提取实现；部分公开 API 仍保留给后续附件类型复用。
 #![allow(dead_code)]
 
 pub mod attachment_id;

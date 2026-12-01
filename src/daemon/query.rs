@@ -5140,7 +5140,7 @@ pub async fn q_biz_articles(
 //   要可枚举几千条；resource lookup 留到 `q_extract` 才做。
 // - `q_extract` 走完整链：`AttachmentId` → `message_resource.db` 查 md5 →
 //   `<wxchat_base>/msg/attach/...` 找 .dat → 按 magic 分发到 v1/v2 decoder → 写盘。
-// - V2 image AES key 通过 `image_key::default_provider()` 拿（codex 后续填实现）。
+// - V2 image AES key 通过 `image_key::default_provider()` 按平台提取。
 //   缺 key 时 V2 解码会返回明确错误，CLI 直接抛给用户。
 
 /// 列出某会话内的附件消息（当前仅 image）。返回每条的 `attachment_id`，

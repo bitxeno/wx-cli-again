@@ -10,9 +10,7 @@
 //! 16 的倍数时，PKCS7 还会再加一整块 padding，所以再 +16。等价于
 //! `aes_size + (16 - aes_size % 16)`。
 //!
-//! ⚠️ 此模块由 codex 落地完整 V2 实现 + image key 模块。当前只提供一个
-//! `decode` 入口骨架，方便 v1_aes 路径（固定 key）和 dispatch 一起编译过。
-//! `aes_key=None` 时返回带具体诊断信息的错误。
+//! `aes_key=None` 时返回明确诊断；平台 key provider 负责从本机 WeChat 获取密钥。
 
 use anyhow::{anyhow, bail, Result};
 
@@ -30,7 +28,7 @@ pub fn decode(file_bytes: &[u8], key: V2KeyMaterial<'_>) -> Result<DecodedImage>
     }
 
     let aes_key = key.aes_key.ok_or_else(|| {
-        anyhow!("V2 .dat: 需要 image AES key（codex 的 image_key 模块尚未填充）")
+        anyhow!("V2 .dat: 缺少 image AES key（平台 key provider 未能提取密钥）")
     })?;
 
     let aes_size = u32::from_le_bytes(file_bytes[6..10].try_into().unwrap()) as usize;
