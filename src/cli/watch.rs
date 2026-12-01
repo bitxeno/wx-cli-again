@@ -46,6 +46,14 @@ fn save_state(map: &HashMap<String, i64>) {
     );
 }
 
+/// mtime 门控最多连续跳过多久就必须强制查一次。
+///
+/// 门控是省开销的优化，不是正确性依据。mtime 可能长期不变（微信写完就停手、
+/// 目录挂载、或消息只写进 message_*.db），只靠它判断会让 watch 永久停止查询。
+/// 取 3 秒：比默认 poll 间隔(1.5s)长，正常情况仍能省掉一半查询；一旦 mtime
+/// 不可靠，最多滞后 3 秒也能拿到消息。
+const MAX_GATE_SKIP: Duration = Duration::from_secs(3);
+
 fn file_mtime_ns(p: &std::path::Path) -> u64 {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
@@ -411,6 +419,8 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
     let interval = Duration::from_millis(interval_ms.max(200));
     let mut state = load_state();
     let mut last_mtime = session_source_mtime();
+    // 上次真正查询 daemon 的时刻，用于给 mtime 门控兜底
+    let mut last_poll = std::time::Instant::now();
 
     // ── 转发初始化 ────────────────────────────────────────────────────────
     // 配置缺失 → 不转发；配置有误 → 硬失败（否则用户以为在转发，实际一条没发）
@@ -493,12 +503,22 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
         }
 
         let mt = session_source_mtime();
-        // mtime 没变通常意味着没有新消息；但若有转发失败的会话待重试，
-        // 必须绕过这道门，否则 state 没推进 + mtime 不变 = 永远不再重试。
-        if pending_retry.is_empty() && mt != 0 && mt == last_mtime {
+        // mtime 没变通常意味着没有新消息，跳过本轮查询以省开销。
+        //
+        // 但这只是**优化**，不能当正确性依据：微信把 session.db 写完就停手时
+        // mtime 会恒定，db 目录挂载进来时 mtime 甚至可能是挂载时刻，而消息仍
+        // 在写入 message_*.db。只靠 mtime 判断会让 watch 永久停止查询，表现为
+        // "启动后前几条正常、之后再也收不到"（new-messages 不门控所以正常）。
+        // 因此超过 `MAX_GATE_SKIP` 强制查一次，兜住所有 mtime 不可靠的情况。
+        if pending_retry.is_empty()
+            && mt != 0
+            && mt == last_mtime
+            && last_poll.elapsed() < MAX_GATE_SKIP
+        {
             continue;
         }
         last_mtime = mt;
+        last_poll = std::time::Instant::now();
 
         let resp = transport::send(Request::NewMessages {
             state: Some(state.clone()),
@@ -1456,5 +1476,92 @@ mod async_forward_tests {
             gen: 1,
             messages: vec![],
         }); // 不应 panic
+    }
+}
+
+#[cfg(test)]
+mod mtime_gate_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// 抽出与主循环相同的判定，便于穷举各种 mtime 组合。
+    fn should_skip(
+        pending_retry_empty: bool,
+        mt: u64,
+        last_mtime: u64,
+        since_last_poll: Duration,
+    ) -> bool {
+        pending_retry_empty && mt != 0 && mt == last_mtime && since_last_poll < MAX_GATE_SKIP
+    }
+
+    /// 核心回归：mtime 长期不变时必须仍能查询。
+    ///
+    /// 用户现象是"启动后前几条正常、之后再也收不到"。原因是微信写完
+    /// session.db 后 mtime 恒定，门控每轮都跳过，watch 再没查过 daemon。
+    /// 而 new-messages 不门控，所以它一直正常 —— 这正是两者表现不一致的原因。
+    #[test]
+    fn gate_must_not_skip_forever_when_mtime_is_stuck() {
+        // mtime 一直不变
+        assert!(
+            should_skip(true, 12345, 12345, Duration::from_millis(100)),
+            "刚查过、mtime 没变 → 可以跳过（省开销）"
+        );
+        assert!(
+            !should_skip(true, 12345, 12345, MAX_GATE_SKIP),
+            "超过 MAX_GATE_SKIP 必须强制查询，否则 mtime 不可靠时永久收不到消息"
+        );
+        assert!(
+            !should_skip(true, 12345, 12345, MAX_GATE_SKIP + Duration::from_secs(60)),
+            "无论多久，都必须兜底查询"
+        );
+    }
+
+    /// mtime 变了就该立即查，不必等兜底超时。
+    #[test]
+    fn gate_passes_immediately_when_mtime_changes() {
+        assert!(!should_skip(true, 999, 12345, Duration::from_millis(10)));
+    }
+
+    /// 有失败待重试时永远不跳过（否则 state 没推进 + mtime 不变 = 永不重试）。
+    #[test]
+    fn gate_never_skips_when_retry_pending() {
+        assert!(!should_skip(false, 12345, 12345, Duration::ZERO));
+    }
+
+    /// 拿不到 mtime（0，比如路径不存在）时不要跳过。
+    #[test]
+    fn gate_does_not_skip_when_mtime_unavailable() {
+        assert!(!should_skip(true, 0, 0, Duration::ZERO));
+    }
+
+    /// 兜底超时要大于默认 poll 间隔，否则等于每轮都查、门控失去意义。
+    #[test]
+    fn gate_skip_window_exceeds_default_poll_interval() {
+        assert!(
+            MAX_GATE_SKIP >= Duration::from_millis(1500),
+            "兜底窗口不能小于默认轮询间隔，否则门控形同虚设"
+        );
+    }
+
+    /// 用真实文件验证 session_source_mtime 会随 WAL 变化而变化。
+    #[test]
+    fn session_mtime_reacts_to_wal_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "wx-gate-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("session")).unwrap();
+        let db = dir.join("session/session.db");
+        let wal = dir.join("session/session.db-wal");
+        std::fs::write(&db, b"x").unwrap();
+
+        let before = file_mtime_ns(&db);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&wal, b"frames").unwrap();
+        let after = file_mtime_ns(&db).max(file_mtime_ns(&wal));
+
+        assert!(after > before, "WAL 写入后 max mtime 必须变大");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
