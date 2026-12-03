@@ -271,7 +271,8 @@ wx watch --json                   # 输出 JSON，便于管道处理
     "chat_id": "-1001234567890",
     "chat_whitelist": ["wxid_example", "家人群"],
     "disable_notification": false,
-    "forward_biz_articles": false
+    "forward_biz_articles": false,
+    "biz_account_whitelist": ["Datawhale", "gh_xxxxxxxxxxxx"]
   }
 }
 ```
@@ -285,6 +286,7 @@ wx watch --json                   # 输出 JSON，便于管道处理
 | `message_thread_id` | 否 | 论坛话题 id |
 | `disable_notification` | 否 | 静默发送 |
 | `forward_biz_articles` | 否 | 同时转发公众号更新（见下）。默认 `false` |
+| `biz_account_whitelist` | 否 | **仅**限定转发哪些公众号（见下）。为空时回退 `chat_whitelist` |
 
 白名单每一项按 **username（如 `wxid_xxx` / `xxx@chatroom`）或显示名** 做**精确**匹配，大小写不敏感。不写白名单就全部转发。
 
@@ -316,7 +318,9 @@ wx watch --json                   # 输出 JSON，便于管道处理
 公众号推送文章存在**独立的** `biz_message_*.db` 分片里，不在普通会话消息流（`message_*.db`）中，所以默认的 `wx watch` 收不到、也不会转发它们。要把指定公众号的更新推到 Telegram：
 
 1. 打开开关：命令行加 `--biz-articles`，或在 `config.json` 的 `telegram` 段设 `"forward_biz_articles": true`。
-2. 用 `chat_whitelist` 限定公众号：按**公众号 username（`gh_*`）或显示名**精确匹配，例如 `"chat_whitelist": ["Datawhale", "gh_xxxx"]`。白名单为空时转发**所有**公众号的更新。
+2. 用 **`biz_account_whitelist`** 按公众号 Account 信息限定要转发的公众号：按**公众号 username（`gh_*` / 认证号 wxid）或显示名**精确匹配，大小写不敏感，例如 `"biz_account_whitelist": ["Datawhale", "gh_xxxx"]`。
+
+`biz_account_whitelist` **只作用于公众号**，与普通会话的 `chat_whitelist` 相互独立——可以做到「普通消息全转发，公众号只看某几个」，或反过来互不影响。它为空或缺省时**回退到 `chat_whitelist`**（保持老配置行为不变）；两者都为空时转发**所有**公众号的更新。
 
 开关打开后 `wx watch` 会额外轮询 `biz_message_*.db`（按这些分片自身的 mtime 门控，不影响原来的消息监听），每条新推送展开为一条消息：
 

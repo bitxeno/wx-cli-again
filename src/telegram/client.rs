@@ -413,6 +413,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         };
         let c = TelegramClient::new(&cfg).unwrap();
         // 基地址去掉了尾部斜杠，token 在路径里
@@ -429,6 +430,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         };
         assert!(TelegramClient::new(&cfg).is_err());
     }
@@ -443,6 +445,7 @@ mod tests {
             message_thread_id: Some(0),
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         };
         let c = TelegramClient::new(&cfg).unwrap();
         assert_eq!(c.thread_id, None);
@@ -519,6 +522,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         };
         let mut c = TelegramClient::new(&cfg).unwrap();
         c.min_interval = Duration::ZERO; // 测试里不等 1s

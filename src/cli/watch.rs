@@ -193,15 +193,18 @@ impl BackgroundForwarder {
         cfg: TelegramConfig,
         loader: Box<ImageLoader<'static>>,
     ) -> Self {
-        Self::spawn_named("wx-tg-forward", sender, cfg, loader)
+        Self::spawn_named("wx-tg-forward", sender, cfg, loader, false)
     }
 
-    /// 带线程名的构造：普通消息与公众号推送各起一个后台线程，线程名不同便于排查。
+    /// 带线程名 + `biz_mode` 的构造：普通消息与公众号推送各起一个后台线程，
+    /// 线程名不同便于排查；`biz_mode` 决定白名单用 `chat_whitelist` 还是
+    /// `biz_account_whitelist`。
     fn spawn_named(
         thread_name: &str,
         mut sender: TelegramClient,
         cfg: TelegramConfig,
         mut loader: Box<ImageLoader<'static>>,
+        biz_mode: bool,
     ) -> Self {
         let (tx, job_rx) = std::sync::mpsc::channel::<ForwardJob>();
         let (report_tx, rx) = std::sync::mpsc::channel::<ForwardReport>();
@@ -212,8 +215,14 @@ impl BackgroundForwarder {
                 // 去重集合只在这个线程里用，主循环不必关心
                 let mut seen: HashSet<(String, i64)> = HashSet::new();
                 for job in job_rx {
-                    let outcome =
-                        forward_messages(&mut sender, &cfg, &job.messages, &mut seen, Some(&mut loader));
+                    let outcome = forward_messages(
+                        &mut sender,
+                        &cfg,
+                        &job.messages,
+                        &mut seen,
+                        Some(&mut loader),
+                        biz_mode,
+                    );
                     let (failed, touched) = match outcome {
                         Some(o) => {
                             let mut t = o.committed.clone();
@@ -297,6 +306,7 @@ fn forward_messages(
     messages: &[serde_json::Value],
     seen: &mut HashSet<(String, i64)>,
     mut load_image: Option<&mut ImageLoader<'_>>,
+    biz_mode: bool,
 ) -> Option<ForwardOutcome> {
     let mut outcome = ForwardOutcome::default();
 
@@ -304,8 +314,15 @@ fn forward_messages(
         let username = msg.get("username").and_then(|v| v.as_str()).unwrap_or("");
         let chat = msg.get("chat").and_then(|v| v.as_str()).unwrap_or("");
 
-        // 不在白名单：不转发，但 state 照常推进（否则会永远积压）
-        if !cfg.should_forward(username, chat) {
+        // 不在白名单：不转发，但 state 照常推进（否则会永远积压）。
+        // 公众号走独立的 biz_account_whitelist（未配置时回退 chat_whitelist），
+        // 普通消息走 chat_whitelist——两套过滤互不干扰。
+        let allowed = if biz_mode {
+            cfg.should_forward_account(username, chat)
+        } else {
+            cfg.should_forward(username, chat)
+        };
+        if !allowed {
             outcome.committed.insert(username.to_string());
             continue;
         }
@@ -526,12 +543,20 @@ pub fn cmd_watch(
                 let biz_fw = if forward_biz_override || tg.forward_biz_articles {
                     let client2 = crate::telegram::client::client_from_config(&tg)?;
                     let loader2: Box<ImageLoader<'static>> = Box::new(|_| None);
-                    eprintln!("公众号更新转发已启用（biz_message_*.db）");
+                    let scope = if !tg.biz_account_whitelist.is_empty() {
+                        format!("（公众号白名单 {} 项）", tg.biz_account_whitelist.len())
+                    } else if !tg.chat_whitelist.is_empty() {
+                        format!("（沿用 chat_whitelist {} 项）", tg.chat_whitelist.len())
+                    } else {
+                        "（未限定：转发全部公众号）".to_string()
+                    };
+                    eprintln!("公众号更新转发已启用（biz_message_*.db）{scope}");
                     Some(BackgroundForwarder::spawn_named(
                         "wx-tg-forward-biz",
                         client2,
                         tg,
                         loader2,
+                        true,
                     ))
                 } else {
                     None
@@ -940,6 +965,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         }
     }
 
@@ -961,7 +987,7 @@ mod tests {
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None, false).unwrap();
 
         assert_eq!(sender.sent.len(), 2);
         assert!(out.committed.contains("wxid_a"));
@@ -976,7 +1002,7 @@ mod tests {
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None, false).unwrap();
 
         assert_eq!(sender.sent.len(), 1);
         assert!(sender.sent[0].contains("yes"));
@@ -1004,8 +1030,8 @@ mod tests {
         });
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
-        let out = forward_messages(&mut sender, &cfg, &[m], &mut seen, None).unwrap();
-
+        // 公众号消息用 biz_mode=true 走账号白名单逻辑
+        let out = forward_messages(&mut sender, &cfg, &[m], &mut seen, None, true).unwrap();
         // 不是图片 → 走 sendMessage，不发照片
         assert!(sender.photos.is_empty());
         assert_eq!(sender.sent.len(), 1);
@@ -1032,12 +1058,62 @@ mod tests {
         });
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
-        let out = forward_messages(&mut sender, &cfg, &[keep, drop], &mut seen, None).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &[keep, drop], &mut seen, None, true).unwrap();
 
         assert_eq!(sender.sent.len(), 1);
         assert!(sender.sent[0].contains("标题一"));
         // 未匹配的公众号也要提交水位，避免积压
         assert!(out.committed.contains("gh_other"));
+    }
+
+    #[test]
+    fn biz_account_whitelist_overrides_chat_whitelist_for_articles() {
+        // 普通消息白名单只放行"家人群"；公众号白名单单独放行 gh_news。
+        // 公众号转发应按 biz_account_whitelist 判定，不看 chat_whitelist。
+        let mut cfg = tg(&["家人群"]);
+        cfg.biz_account_whitelist = vec!["gh_news".into()];
+        let keep = json!({
+            "username": "gh_news", "chat": "新闻号", "is_group": false,
+            "content": "标题\nhttps://mp.weixin.qq.com/s/n", "time": "t",
+            "timestamp": 1_i64, "local_id": 1,
+        });
+        let drop = json!({
+            "username": "gh_other", "chat": "别的号", "is_group": false,
+            "content": "别的\nhttps://mp.weixin.qq.com/s/o", "time": "t",
+            "timestamp": 1_i64, "local_id": 2,
+        });
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+        let out = forward_messages(&mut sender, &cfg, &[keep, drop], &mut seen, None, true).unwrap();
+
+        assert_eq!(sender.sent.len(), 1);
+        assert!(sender.sent[0].contains("新闻号"));
+        assert!(out.committed.contains("gh_other"));
+    }
+
+    #[test]
+    fn biz_account_whitelist_matches_display_name() {
+        let mut cfg = tg(&[]);
+        cfg.biz_account_whitelist = vec!["Datawhale".into()];
+        let keep = json!({
+            "username": "gh_datawhale", "chat": "Datawhale", "is_group": false,
+            "content": "x", "time": "t", "timestamp": 1_i64, "local_id": 1,
+        });
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+        forward_messages(&mut sender, &cfg, &[keep], &mut seen, None, true).unwrap();
+        assert_eq!(sender.sent.len(), 1, "应能用显示名精确匹配公众号");
+    }
+
+    #[test]
+    fn biz_account_whitelist_unset_falls_back_to_chat_whitelist() {
+        // 未配置 biz_account_whitelist 时回退 chat_whitelist，老配置行为不变
+        let cfg = tg(&["gh_demo"]);
+        assert!(cfg.should_forward_account("gh_demo", "示例公众号"));
+        assert!(!cfg.should_forward_account("gh_other", "别的号"));
+        // 空 chat_whitelist + 空 biz → 全转发
+        let c2 = tg(&[]);
+        assert!(c2.should_forward_account("gh_any", "任何号"));
     }
 
     #[test]
@@ -1057,7 +1133,7 @@ mod tests {
         let mut sender = FakeSender::failing_on("will-fail");
         let mut seen = HashSet::new();
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None, false).unwrap();
 
         assert!(out.failed.contains("wxid_a"));
         assert!(!out.committed.contains("wxid_a"));
@@ -1077,7 +1153,7 @@ mod tests {
             chat_msg("wxid_a", 2, "will-fail"),
         ];
         let mut s1 = FakeSender::failing_on("will-fail");
-        let out1 = forward_messages(&mut s1, &cfg, &round1, &mut seen, None).unwrap();
+        let out1 = forward_messages(&mut s1, &cfg, &round1, &mut seen, None, false).unwrap();
         assert_eq!(s1.sent.len(), 1);
         assert!(out1.failed.contains("wxid_a"));
 
@@ -1086,7 +1162,7 @@ mod tests {
             chat_msg("wxid_a", 1, "first"),
             chat_msg("wxid_a", 2, "will-fail"),
         ];
-        let out2 = forward_messages(&mut sender, &cfg, &round2, &mut seen, None).unwrap();
+        let out2 = forward_messages(&mut sender, &cfg, &round2, &mut seen, None, false).unwrap();
 
         // 第一条不该重发（去重生效），第二条重发成功
         assert_eq!(sender.sent.len(), 1, "已成功投递的消息不应重复发送");
@@ -1100,7 +1176,7 @@ mod tests {
         let cfg = tg(&[]);
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
-        let out = forward_messages(&mut sender, &cfg, &[], &mut seen, None).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &[], &mut seen, None, false).unwrap();
         assert!(out.committed.is_empty());
         assert!(out.failed.is_empty());
     }
@@ -1178,6 +1254,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         };
         let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
         // 测试里不等 1s 限流
@@ -1195,7 +1272,7 @@ mod tests {
                    "is_group":false}),
         ];
         let mut seen = HashSet::new();
-        let out = forward_messages(&mut client, &cfg, &msgs, &mut seen, None).unwrap();
+        let out = forward_messages(&mut client, &cfg, &msgs, &mut seen, None, false).unwrap();
 
         // 白名单命中 1 条；另两个会话未命中但 state 要推进
         assert_eq!(out.failed.len(), 0);
@@ -1223,6 +1300,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         };
         let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
         client.set_min_interval_for_test(std::time::Duration::ZERO);
@@ -1234,7 +1312,7 @@ mod tests {
                    "time":"t2","sender":"","content":"二"}),
         ];
         let mut seen = HashSet::new();
-        forward_messages(&mut client, &cfg, &msgs, &mut seen, None).unwrap();
+        forward_messages(&mut client, &cfg, &msgs, &mut seen, None, false).unwrap();
 
         let got = log.lock().unwrap().clone();
         assert_eq!(got.len(), 2, "白名单为空应全部转发");
@@ -1273,7 +1351,7 @@ mod tests {
         let mut seen = HashSet::new();
         let mut loader = fake_loader;
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader), false).unwrap();
 
         assert_eq!(sender.photos.len(), 1, "图片应走 sendPhoto");
         assert!(sender.sent.is_empty(), "不应再发一条文本");
@@ -1291,7 +1369,7 @@ mod tests {
         let mut seen = HashSet::new();
         let mut loader = fake_loader;
 
-        forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+        forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader), false).unwrap();
 
         let caption = &sender.photos[0].2;
         assert!(caption.contains("[wxid_a]"), "caption 应带会话: {caption}");
@@ -1307,7 +1385,7 @@ mod tests {
         let mut seen = HashSet::new();
         let mut loader = fake_loader;
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader), false).unwrap();
 
         assert!(sender.photos.is_empty());
         assert_eq!(sender.sent.len(), 1, "降级后应发一条文本");
@@ -1326,7 +1404,7 @@ mod tests {
         let mut seen = HashSet::new();
         let mut loader = failing_loader;
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader), false).unwrap();
 
         assert!(sender.photos.is_empty());
         assert_eq!(sender.sent.len(), 1);
@@ -1342,7 +1420,7 @@ mod tests {
         let mut sender = FakeSender::new();
         let mut seen = HashSet::new();
 
-        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None).unwrap();
+        let out = forward_messages(&mut sender, &cfg, &msgs, &mut seen, None, false).unwrap();
 
         assert!(sender.photos.is_empty());
         assert_eq!(sender.sent.len(), 1);
@@ -1361,7 +1439,7 @@ mod tests {
         let mut seen = HashSet::new();
         let mut loader = fake_loader;
 
-        forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+        forward_messages(&mut sender, &cfg, &msgs, &mut seen, Some(&mut loader), false).unwrap();
 
         assert!(sender.photos.is_empty(), "文本消息不应走 sendPhoto");
         assert_eq!(sender.sent.len(), 1);
@@ -1451,6 +1529,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         };
         let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
         client.set_min_interval_for_test(std::time::Duration::ZERO);
@@ -1458,7 +1537,7 @@ mod tests {
         let msgs = vec![image_msg("wxid_a", 7)];
         let mut seen = HashSet::new();
         let mut loader = fake_loader;
-        forward_messages(&mut client, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+        forward_messages(&mut client, &cfg, &msgs, &mut seen, Some(&mut loader), false).unwrap();
 
         let got = log.lock().unwrap().clone();
         assert_eq!(got.len(), 1, "应只发一次请求");
@@ -1554,6 +1633,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         };
         let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
         client.set_min_interval_for_test(std::time::Duration::ZERO);
@@ -1561,7 +1641,7 @@ mod tests {
         let msgs = vec![image_msg("wxid_a", 7)];
         let mut seen = HashSet::new();
         let mut loader = fake_loader;
-        let out = forward_messages(&mut client, &cfg, &msgs, &mut seen, Some(&mut loader)).unwrap();
+        let out = forward_messages(&mut client, &cfg, &msgs, &mut seen, Some(&mut loader), false).unwrap();
 
         let paths = log.lock().unwrap().clone();
         assert_eq!(paths.len(), 2, "应先试 sendPhoto 再降级 sendMessage: {paths:?}");
@@ -1588,6 +1668,7 @@ mod async_forward_tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         }
     }
 

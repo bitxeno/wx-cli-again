@@ -9,6 +9,7 @@
         "chat_id": "-1001234567890",
         "chat_whitelist": ["wxid_example", "家人群"],
         "disable_notification": false,
-        "forward_biz_articles": false
+        "forward_biz_articles": false,
+        "biz_account_whitelist": ["Datawhale", "gh_xxxxxxxxxxxx"]
     }
 }

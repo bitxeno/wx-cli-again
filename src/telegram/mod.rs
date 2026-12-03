@@ -44,6 +44,15 @@ pub struct TelegramConfig {
     /// 需要单独开启。开启后 `wx watch` 会把匹配白名单的公众号新文章推到 Telegram。
     #[serde(default)]
     pub forward_biz_articles: bool,
+    /// 公众号转发白名单（**仅作用于公众号文章**，与 `chat_whitelist` 相互独立）。
+    ///
+    /// 每一项按公众号 `username`（`gh_*` / 认证号 wxid）或**显示名**精确匹配，
+    /// 大小写不敏感，同样刻意不做模糊匹配。为空或缺省时**回退到 `chat_whitelist`**
+    /// ——这样已用 `chat_whitelist` 限定公众号的老配置行为不变。
+    ///
+    /// 有了它就能做到「普通消息全转发、公众号只看某几个」或反过来，互不干扰。
+    #[serde(default)]
+    pub biz_account_whitelist: Vec<String>,
 }
 
 /// 默认 Bot API 基地址。
@@ -75,16 +84,6 @@ impl TelegramConfig {
         self.message_thread_id.filter(|id| *id > 0)
     }
 
-    /// 去掉空白的白名单项。
-    fn effective_whitelist(&self) -> Vec<String> {
-        self.chat_whitelist
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect()
-    }
-
     /// 该消息是否应转发。
     ///
     /// 白名单为空 → 全部转发。非空时按 `username`（稳定 id）或 `chat`（显示名）
@@ -93,17 +92,45 @@ impl TelegramConfig {
     /// 刻意不做模糊匹配：白名单里写个 `"群"` 若按子串匹配，会命中所有带「群」
     /// 字的会话，把私聊静默转发出去。宁可不匹配，也不要多匹配。
     pub fn should_forward(&self, username: &str, chat: &str) -> bool {
-        let whitelist = self.effective_whitelist();
-        if whitelist.is_empty() {
-            return true;
-        }
-        let username = username.trim().to_lowercase();
-        let chat = chat.trim().to_lowercase();
-        whitelist.iter().any(|want| {
-            let want = want.to_lowercase();
-            want == username || want == chat
-        })
+        match_whitelist(&self.chat_whitelist, username, chat)
     }
+
+    /// 该**公众号文章**是否应转发。
+    ///
+    /// 优先用 `biz_account_whitelist`（专门限定公众号，与普通会话白名单解耦）；
+    /// 该表为空时回退到 `chat_whitelist`，保持老配置行为不变。匹配规则同
+    /// `should_forward`：按公众号 username 或显示名精确匹配、大小写不敏感。
+    pub fn should_forward_account(&self, username: &str, display: &str) -> bool {
+        if effective_whitelist(&self.biz_account_whitelist).is_empty() {
+            match_whitelist(&self.chat_whitelist, username, display)
+        } else {
+            match_whitelist(&self.biz_account_whitelist, username, display)
+        }
+    }
+}
+
+/// 去掉空白的白名单项。
+fn effective_whitelist(list: &[String]) -> Vec<String> {
+    list.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// 按 `username` 或 `display` 做精确、大小写不敏感的匹配。
+/// 空白名单 → 全部命中（转发全部）。
+fn match_whitelist(list: &[String], username: &str, display: &str) -> bool {
+    let whitelist = effective_whitelist(list);
+    if whitelist.is_empty() {
+        return true;
+    }
+    let username = username.trim().to_lowercase();
+    let display = display.trim().to_lowercase();
+    whitelist.iter().any(|want| {
+        let want = want.to_lowercase();
+        want == username || want == display
+    })
 }
 
 /// 发消息的能力。
@@ -220,6 +247,7 @@ mod tests {
             message_thread_id: None,
             disable_notification: false,
             forward_biz_articles: false,
+            biz_account_whitelist: vec![],
         }
     }
 
@@ -288,6 +316,56 @@ mod tests {
         )
         .unwrap();
         assert!(on.forward_biz_articles);
+    }
+
+    #[test]
+    fn biz_account_whitelist_deserializes_and_defaults_empty() {
+        let none: TelegramConfig =
+            serde_json::from_value(json!({"bot_token":"1:a","chat_id":"2"})).unwrap();
+        assert!(none.biz_account_whitelist.is_empty());
+        let some: TelegramConfig = serde_json::from_value(json!({
+            "bot_token":"1:a","chat_id":"2",
+            "biz_account_whitelist":["gh_news","Datawhale"]
+        }))
+        .unwrap();
+        assert_eq!(some.biz_account_whitelist, vec!["gh_news", "Datawhale"]);
+    }
+
+    #[test]
+    fn should_forward_account_prefers_biz_whitelist() {
+        let mut c = cfg(&["家人群"]); // 普通白名单只放行某个群
+        c.biz_account_whitelist = vec!["gh_news".into()];
+        // 公众号按 biz_account_whitelist 判定，与 chat_whitelist 无关
+        assert!(c.should_forward_account("gh_news", "新闻号"));
+        assert!(!c.should_forward_account("gh_other", "别的号"));
+        // 普通消息仍走 chat_whitelist
+        assert!(c.should_forward("1@chatroom", "家人群"));
+        assert!(!c.should_forward("gh_news", "新闻号"));
+    }
+
+    #[test]
+    fn should_forward_account_falls_back_to_chat_whitelist_when_biz_empty() {
+        let c = cfg(&["gh_demo"]);
+        assert!(c.biz_account_whitelist.is_empty());
+        assert!(c.should_forward_account("gh_demo", "示例公众号"));
+        assert!(!c.should_forward_account("gh_other", "别的号"));
+    }
+
+    #[test]
+    fn should_forward_account_empty_everything_forwards_all() {
+        let c = cfg(&[]);
+        assert!(c.should_forward_account("gh_any", "任意号"));
+    }
+
+    #[test]
+    fn should_forward_account_is_exact_and_case_insensitive() {
+        let mut c = cfg(&[]);
+        c.biz_account_whitelist = vec!["DataWhale".into()];
+        assert!(c.should_forward_account("gh_datawhale", "Datawhale"));
+        // 不做子串匹配：写 "Whale" 不能命中 "Datawhale"
+        let mut c2 = cfg(&[]);
+        c2.biz_account_whitelist = vec!["Whale".into()];
+        assert!(!c2.should_forward_account("gh_datawhale", "Datawhale"));
     }
 
     #[test]

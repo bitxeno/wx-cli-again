@@ -261,7 +261,7 @@ wx biz-articles --since 2026-05-10 --json | jq '.[].url'
 
 每条返回的字段：`account` / `account_username`（`gh_*`）/ `title` / `url`（`mp.weixin.qq.com` 链接）/ `digest` / `cover_url` / `time` + `timestamp`（文章发布时间）/ `recv_time_str` + `recv_time`（微信接收推送的时间）。多图文推送会展开为多行。
 
-**注意**：公众号推送在独立的 `biz_message_*.db` 分片里，**不在**普通 `message_*.db` 的会话消息流中，所以 `wx watch` 默认收不到、`new-messages` 也不会包含它们。要把公众号更新转发到 Telegram，给 `wx watch` 加 `--biz-articles`（或在 `config.json` 的 `telegram` 段设 `"forward_biz_articles": true`），并用 `chat_whitelist` 按 `gh_*` / 显示名精确限定公众号。前提是 `all_keys.json` 里有 `biz_message_*.db` 的密钥（`wx doctor` 检查，缺则 `sudo wx key extract --hook-seconds 90`）。
+**注意**：公众号推送在独立的 `biz_message_*.db` 分片里，**不在**普通 `message_*.db` 的会话消息流中，所以 `wx watch` 默认收不到、`new-messages` 也不会包含它们。要把公众号更新转发到 Telegram，给 `wx watch` 加 `--biz-articles`（或在 `config.json` 的 `telegram` 段设 `"forward_biz_articles": true`），并用 `biz_account_whitelist` 按 `gh_*` / 显示名精确限定公众号（该白名单仅作用于公众号，与普通 `chat_whitelist` 独立；为空时回退 `chat_whitelist`）。前提是 `all_keys.json` 里有 `biz_message_*.db` 的密钥（`wx doctor` 检查，缺则 `sudo wx key extract --hook-seconds 90`）。
 
 ### 附件提取（图片）
 
