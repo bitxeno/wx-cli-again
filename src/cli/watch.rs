@@ -18,14 +18,18 @@ fn state_file() -> PathBuf {
     crate::config::cli_dir().join("watch_state.json")
 }
 
-fn load_state() -> HashMap<String, i64> {
+/// 读某个域的水位（`watch_state.json` 里的一个顶层 key：`sessions` / `biz`）。
+///
+/// 普通会话消息和公众号推送是两个独立的增量域，用一个文件的两个 key 分开存，
+/// 避免互相覆盖。
+fn load_state_domain(key: &str) -> HashMap<String, i64> {
     let Ok(text) = std::fs::read_to_string(state_file()) else {
         return HashMap::new();
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return HashMap::new();
     };
-    v.get("sessions")
+    v.get(key)
         .and_then(|s| s.as_object())
         .map(|m| {
             m.iter()
@@ -35,15 +39,40 @@ fn load_state() -> HashMap<String, i64> {
         .unwrap_or_default()
 }
 
-fn save_state(map: &HashMap<String, i64>) {
+/// 写入某个域的水位，保留文件里其它域的 key 不变。
+fn save_state_domain(key: &str, map: &HashMap<String, i64>) {
     let path = state_file();
     if let Some(p) = path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
+    let mut root: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    root[key] = serde_json::json!(map);
     let _ = std::fs::write(
         path,
-        serde_json::to_string_pretty(&serde_json::json!({ "sessions": map })).unwrap_or_default(),
+        serde_json::to_string_pretty(&root).unwrap_or_default(),
     );
+}
+
+fn load_state() -> HashMap<String, i64> {
+    load_state_domain("sessions")
+}
+
+fn save_state(map: &HashMap<String, i64>) {
+    save_state_domain("sessions", map)
+}
+
+fn load_biz_state() -> HashMap<String, i64> {
+    load_state_domain("biz")
+}
+
+fn save_biz_state(map: &HashMap<String, i64>) {
+    save_state_domain("biz", map)
 }
 
 /// mtime 门控最多连续跳过多久就必须强制查一次。
@@ -79,11 +108,40 @@ fn session_source_mtime() -> u64 {
         .max(file_mtime_ns(&shm))
 }
 
-/// 一条消息的去重键：会话 + 库内自增 id。
+/// 取 `message/biz_message_*.db`（含 `-wal` / `-shm`）的最大 mtime。
+/// 公众号推送写进独立的 biz 分片，session.db 的 mtime 不会因它变化。
+fn biz_source_mtime() -> u64 {
+    let Ok(cfg) = crate::config::load_config() else {
+        return 0;
+    };
+    let dir = cfg.db_dir.join("message");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut max = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("biz_message_") && name.contains(".db") {
+            max = max.max(file_mtime_ns(&entry.path()));
+        }
+    }
+    max
+}
+
+/// 一条消息的去重键：会话 + 稳定 id。
+///
+/// 普通消息用库内自增 `local_id`；公众号文章消息没有 local_id，daemon 会给一个
+/// 由 url/title 派生的稳定 id。两者都缺时才退化为按内容哈希，保证仍有去重能力。
 fn dedup_key(msg: &serde_json::Value) -> Option<(String, i64)> {
     let username = msg.get("username")?.as_str()?.to_string();
-    let local_id = msg.get("local_id")?.as_i64()?;
-    Some((username, local_id))
+    if let Some(local_id) = msg.get("local_id").and_then(|v| v.as_i64()) {
+        return Some((username, local_id));
+    }
+    let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let time = msg.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
+    let digest = md5::compute(format!("{}\u{1f}{}", time, content));
+    Some((username, (u64::from_le_bytes(digest.0[..8].try_into().unwrap()) & 0x7fff_ffff_ffff_ffff) as i64))
 }
 
 /// 转发结果汇总。
@@ -131,6 +189,16 @@ struct BackgroundForwarder {
 
 impl BackgroundForwarder {
     fn spawn(
+        sender: TelegramClient,
+        cfg: TelegramConfig,
+        loader: Box<ImageLoader<'static>>,
+    ) -> Self {
+        Self::spawn_named("wx-tg-forward", sender, cfg, loader)
+    }
+
+    /// 带线程名的构造：普通消息与公众号推送各起一个后台线程，线程名不同便于排查。
+    fn spawn_named(
+        thread_name: &str,
         mut sender: TelegramClient,
         cfg: TelegramConfig,
         mut loader: Box<ImageLoader<'static>>,
@@ -139,7 +207,7 @@ impl BackgroundForwarder {
         let (report_tx, rx) = std::sync::mpsc::channel::<ForwardReport>();
 
         std::thread::Builder::new()
-            .name("wx-tg-forward".into())
+            .name(thread_name.into())
             .spawn(move || {
                 // 去重集合只在这个线程里用，主循环不必关心
                 let mut seen: HashSet<(String, i64)> = HashSet::new();
@@ -415,7 +483,12 @@ fn load_image_via_daemon(msg: &serde_json::Value) -> Option<(Vec<u8>, String)> {
     Some((data, format!("photo.{format}")))
 }
 
-pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()> {
+pub fn cmd_watch(
+    interval_ms: u64,
+    limit: usize,
+    opts: OutputOpts,
+    forward_biz_override: bool,
+) -> Result<()> {
     let interval = Duration::from_millis(interval_ms.max(200));
     let mut state = load_state();
     let mut last_mtime = session_source_mtime();
@@ -424,7 +497,10 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
 
     // ── 转发初始化 ────────────────────────────────────────────────────────
     // 配置缺失 → 不转发；配置有误 → 硬失败（否则用户以为在转发，实际一条没发）
-    let forwarder: Option<BackgroundForwarder> = {
+    let (forwarder, biz_forwarder): (
+        Option<BackgroundForwarder>,
+        Option<BackgroundForwarder>,
+    ) = {
         let cfg = crate::config::load_config()?;
         if let Some(err) = cfg.telegram_error {
             anyhow::bail!("config.json 的 telegram 配置有误：{err}");
@@ -441,11 +517,35 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
                         format!("（白名单 {} 项）", tg.chat_whitelist.len())
                     }
                 );
-                // 转发放后台线程：Telegram 慢/卡不影响终端实时打印
+                // 普通会话转发放后台线程：Telegram 慢/卡不影响终端实时打印
                 let loader: Box<ImageLoader<'static>> = Box::new(load_image_via_daemon);
-                Some(BackgroundForwarder::spawn(client, tg, loader))
+                let fw = BackgroundForwarder::spawn(client, tg.clone(), loader);
+
+                // 公众号转发：CLI `--biz-articles` 或 config `forward_biz_articles` 任一开启即启用。
+                // 独立后台线程 + 独立去重集合，避免与普通消息的去重相撞。
+                let biz_fw = if forward_biz_override || tg.forward_biz_articles {
+                    let client2 = crate::telegram::client::client_from_config(&tg)?;
+                    let loader2: Box<ImageLoader<'static>> = Box::new(|_| None);
+                    eprintln!("公众号更新转发已启用（biz_message_*.db）");
+                    Some(BackgroundForwarder::spawn_named(
+                        "wx-tg-forward-biz",
+                        client2,
+                        tg,
+                        loader2,
+                    ))
+                } else {
+                    None
+                };
+                (Some(fw), biz_fw)
             }
-            None => None,
+            None => {
+                if forward_biz_override {
+                    eprintln!(
+                        "[watch] --biz-articles 已开启，但 config.json 没有 telegram 段，无法转发公众号"
+                    );
+                }
+                (None, None)
+            }
         }
     };
 
@@ -472,6 +572,38 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
         }
     }
 
+    // ── 公众号增量状态初始化 ──────────────────────────────────────────────
+    let mut biz_state = load_biz_state();
+    let mut last_biz_mtime = biz_source_mtime();
+    let mut last_biz_poll = std::time::Instant::now();
+    // 无 biz 水位时先建 baseline：调用 BizNewMessages(state=None) 拿到全量推送
+    // 对应的 new_state，只保存、不打印/转发，避免把历史文章一次性推出去。
+    if biz_forwarder.is_some() && biz_state.is_empty() {
+        match transport::send(Request::BizNewMessages {
+            state: None,
+            limit,
+        }) {
+            Ok(resp) if resp.ok => {
+                if let Some(obj) = resp.data.get("new_state").and_then(|v| v.as_object()) {
+                    biz_state = obj
+                        .iter()
+                        .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
+                        .collect();
+                    save_biz_state(&biz_state);
+                    eprintln!(
+                        "已建立公众号 baseline（{} 个公众号），等待新推送…",
+                        biz_state.len()
+                    );
+                }
+            }
+            Ok(resp) => eprintln!(
+                "[watch] 公众号 baseline 建立失败: {}",
+                resp.error.unwrap_or_default()
+            ),
+            Err(e) => eprintln!("[watch] 公众号 baseline 请求失败: {e}"),
+        }
+    }
+
     // 上一轮有转发失败、还没提交的会话；非空时绕过 mtime 门控强制重试
     let mut pending_retry: HashSet<String> = HashSet::new();
     // 转发任务的世代号：每次提交递增
@@ -480,6 +612,11 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
     // 用"按世代保存"而不是单个全局快照：后台可能同时排着多批，
     // 如果只留最后一批的快照，早批次失败时就找不到回退点了。
     let mut inflight_prev: HashMap<u64, HashMap<String, i64>> = HashMap::new();
+
+    // 公众号转发同样需要失败回退水位，单独一套
+    let mut biz_pending_retry: HashSet<String> = HashSet::new();
+    let mut biz_gen: u64 = 0;
+    let mut biz_inflight_prev: HashMap<u64, HashMap<String, i64>> = HashMap::new();
 
     loop {
         thread::sleep(interval);
@@ -498,6 +635,105 @@ pub fn cmd_watch(interval_ms: u64, limit: usize, opts: OutputOpts) -> Result<()>
                         report.failed.len(),
                         reverted
                     );
+                }
+            }
+        }
+        if let Some(fw) = biz_forwarder.as_ref() {
+            for report in fw.drain() {
+                let reverted = apply_forward_report(
+                    &report,
+                    &mut biz_state,
+                    &mut biz_pending_retry,
+                    &mut biz_inflight_prev,
+                );
+                if reverted > 0 {
+                    save_biz_state(&biz_state);
+                }
+                if !report.failed.is_empty() {
+                    eprintln!(
+                        "[watch] {} 个公众号转发失败，{} 个已回退水位，下轮重试",
+                        report.failed.len(),
+                        reverted
+                    );
+                }
+            }
+        }
+
+        // ── 公众号增量轮询 ──────────────────────────────────────────────
+        // 独立 mtime 门控：biz 分片变更不会改动 session.db。有失败待重试或超过
+        // MAX_GATE_SKIP 兜底窗口时绕过门控强制查一次（mtime 可能不可靠）。
+        // 用独立的 last_biz_poll 计时：普通会话查询会刷新 last_poll，共用会把 biz
+        // 门控拖成“永远跳过”。
+        if let Some(fw) = biz_forwarder.as_ref() {
+            let bmt = biz_source_mtime();
+            let gate_skip = biz_pending_retry.is_empty()
+                && bmt != 0
+                && bmt == last_biz_mtime
+                && last_biz_poll.elapsed() < MAX_GATE_SKIP;
+            if !gate_skip {
+                last_biz_mtime = bmt;
+                last_biz_poll = std::time::Instant::now();
+                match transport::send(Request::BizNewMessages {
+                    state: Some(biz_state.clone()),
+                    limit,
+                }) {
+                    Ok(resp) if resp.ok => {
+                        let new_biz_state: Option<HashMap<String, i64>> = resp
+                            .data
+                            .get("new_state")
+                            .and_then(|v| v.as_object())
+                            .map(|obj| {
+                                obj.iter()
+                                    .filter_map(|(k, v)| v.as_i64().map(|t| (k.clone(), t)))
+                                    .collect()
+                            });
+                        let biz_msgs = resp
+                            .data
+                            .get("messages")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Array(vec![]));
+                        let biz_arr = biz_msgs.as_array().cloned().unwrap_or_default();
+                        let bn = biz_arr.len();
+
+                        if bn > 0 {
+                            if opts.json {
+                                let _ = print_value(&biz_msgs, &super::output::resolve(true));
+                            } else {
+                                for m in &biz_arr {
+                                    let time =
+                                        m.get("time").and_then(|v| v.as_str()).unwrap_or("");
+                                    let account =
+                                        m.get("account").and_then(|v| v.as_str()).unwrap_or("");
+                                    let title =
+                                        m.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                                    println!("{time} [{account}] {title}");
+                                }
+                            }
+                        }
+
+                        if let Some(ns) = new_biz_state {
+                            if bn > 0 {
+                                biz_gen = biz_gen.wrapping_add(1);
+                                let mut prevs: HashMap<String, i64> = HashMap::new();
+                                for m in &biz_arr {
+                                    if let Some(u) = m.get("username").and_then(|v| v.as_str()) {
+                                        if let Some(old) = biz_state.get(u) {
+                                            prevs.entry(u.to_string()).or_insert(*old);
+                                        }
+                                    }
+                                }
+                                biz_inflight_prev.insert(biz_gen, prevs);
+                                fw.submit(biz_gen, biz_arr.clone());
+                            }
+                            biz_state = ns;
+                            save_biz_state(&biz_state);
+                        }
+                    }
+                    Ok(resp) => eprintln!(
+                        "[watch] 公众号查询失败: {}",
+                        resp.error.unwrap_or_default()
+                    ),
+                    Err(e) => eprintln!("[watch] 公众号查询请求失败: {e}"),
                 }
             }
         }
@@ -614,8 +850,9 @@ mod tests {
     }
 
     #[test]
-    fn dedup_key_missing_local_id_returns_none() {
-        let m = json!({"username": "wxid_a"});
+    fn dedup_key_missing_username_returns_none() {
+        // 没有 username 无法归到某个会话，去重键无从构建
+        let m = json!({"local_id": 7});
         assert_eq!(dedup_key(&m), None);
     }
 
@@ -702,6 +939,7 @@ mod tests {
             api_base: None,
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         }
     }
 
@@ -744,6 +982,72 @@ mod tests {
         assert!(sender.sent[0].contains("yes"));
         // 不在白名单的会话也要提交 state，否则会永远积压
         assert!(out.committed.contains("wxid_b"));
+    }
+
+    #[test]
+    fn biz_article_message_formats_account_title_and_link() {
+        // 公众号文章消息（daemon 的 biz_forward_message 产出形态）应走纯文本并且渲染出
+        // 账号、标题、链接。这里验证它与普通转发管线兼容。
+        let cfg = tg(&[]);
+        let m = json!({
+            "username": "gh_demo",
+            "chat": "示例公众号",
+            "chat_type": "official_account",
+            "is_group": false,
+            "account": "示例公众号",
+            "title": "标题一",
+            "url": "https://mp.weixin.qq.com/s/x",
+            "content": "标题一\ndigest-标题一\nhttps://mp.weixin.qq.com/s/x",
+            "time": "2026-11-30 12:00",
+            "timestamp": 1_700_000_100_i64,
+            "local_id": 123456789,
+        });
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+        let out = forward_messages(&mut sender, &cfg, &[m], &mut seen, None).unwrap();
+
+        // 不是图片 → 走 sendMessage，不发照片
+        assert!(sender.photos.is_empty());
+        assert_eq!(sender.sent.len(), 1);
+        let text = &sender.sent[0];
+        assert!(text.contains("[示例公众号]"), "应带账号: {text}");
+        assert!(text.contains("标题一"), "应带标题: {text}");
+        assert!(text.contains("https://mp.weixin.qq.com/s/x"), "应带链接: {text}");
+        assert!(out.committed.contains("gh_demo"));
+        assert!(out.failed.is_empty());
+    }
+
+    #[test]
+    fn biz_article_respects_whitelist_by_account_username() {
+        let cfg = tg(&["gh_demo"]);
+        let keep = json!({
+            "username": "gh_demo", "chat": "示例公众号", "is_group": false,
+            "content": "标题一\nhttps://mp.weixin.qq.com/s/x", "time": "t",
+            "timestamp": 1_i64, "local_id": 1,
+        });
+        let drop = json!({
+            "username": "gh_other", "chat": "别的号", "is_group": false,
+            "content": "标题二\nhttps://mp.weixin.qq.com/s/y", "time": "t",
+            "timestamp": 1_i64, "local_id": 2,
+        });
+        let mut sender = FakeSender::new();
+        let mut seen = HashSet::new();
+        let out = forward_messages(&mut sender, &cfg, &[keep, drop], &mut seen, None).unwrap();
+
+        assert_eq!(sender.sent.len(), 1);
+        assert!(sender.sent[0].contains("标题一"));
+        // 未匹配的公众号也要提交水位，避免积压
+        assert!(out.committed.contains("gh_other"));
+    }
+
+    #[test]
+    fn dedup_key_falls_back_to_content_for_messages_without_local_id() {
+        // 公众号消息若缺 local_id，也能用 (timestamp, content) 生成稳定去重键
+        let a = json!({"username": "gh_demo", "timestamp": 100_i64, "content": "x"});
+        let b = json!({"username": "gh_demo", "timestamp": 100_i64, "content": "x"});
+        let c = json!({"username": "gh_demo", "timestamp": 100_i64, "content": "y"});
+        assert_eq!(dedup_key(&a), dedup_key(&b));
+        assert_ne!(dedup_key(&a), dedup_key(&c));
     }
 
     #[test]
@@ -873,6 +1177,7 @@ mod tests {
             api_base: Some(base),
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         };
         let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
         // 测试里不等 1s 限流
@@ -917,6 +1222,7 @@ mod tests {
             api_base: Some(base),
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         };
         let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
         client.set_min_interval_for_test(std::time::Duration::ZERO);
@@ -1144,6 +1450,7 @@ mod tests {
             api_base: Some(base),
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         };
         let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
         client.set_min_interval_for_test(std::time::Duration::ZERO);
@@ -1246,6 +1553,7 @@ mod tests {
             api_base: Some(format!("http://127.0.0.1:{port}")),
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         };
         let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
         client.set_min_interval_for_test(std::time::Duration::ZERO);
@@ -1279,6 +1587,7 @@ mod async_forward_tests {
             api_base: Some(base.to_string()),
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         }
     }
 

@@ -4890,7 +4890,7 @@ fn extract_cdata(xml: &str, tag: &str) -> Option<String> {
 
 /// 查询公众号文章推送（biz_message_*.db 分片）
 ///
-/// 每条消息可能包含多篇文章（多图文推送）。返回所有文章展开就的平底列表。
+/// 每条消息可能包含多篇文章（多图文推送）。返回所有文章展开后的平铺列表。
 pub async fn q_biz_articles(
     db: &DbCache,
     names: &Names,
@@ -4900,12 +4900,7 @@ pub async fn q_biz_articles(
     until: Option<i64>,
     unread: bool,
 ) -> Result<Value> {
-    let mut biz_paths = Vec::new();
-    for rel_key in &names.biz_msg_db_keys {
-        if let Some(path) = db.get(rel_key).await? {
-            biz_paths.push(path);
-        }
-    }
+    let biz_paths = biz_shard_paths(db, names).await?;
     if biz_paths.is_empty() {
         return Err(anyhow::anyhow!(
             "无法解密任何 biz_message_*.db，请确认 all_keys.json 包含对应密钥"
@@ -4914,7 +4909,7 @@ pub async fn q_biz_articles(
 
     // 开启 --unread：从 session.db 拿“公众号 + unread_count>0”的 username 子集，
     // 作为合集过滤（与 --account 取交集），后续结果按 account_username 去重取顶 1 篇。
-    let unread_usernames: Option<std::collections::HashSet<String>> = if unread {
+    let unread_usernames: Option<HashSet<String>> = if unread {
         let session_path = db
             .get("session/session.db")
             .await?
@@ -4932,7 +4927,7 @@ pub async fn q_biz_articles(
         })
         .await??;
         // 仅保留公众号类型的未读会话
-        let set: std::collections::HashSet<String> = unread_rows
+        let set: HashSet<String> = unread_rows
             .into_iter()
             .filter(|u| chat_type_of(u, names) == "official_account")
             .collect();
@@ -4945,33 +4940,9 @@ pub async fn q_biz_articles(
         None
     };
 
-    // 1. 从全部 biz shard 的 Name2Id 表收集 username，再推导 md5 -> username
-    let biz_paths2 = biz_paths.clone();
-    let biz_usernames: HashSet<String> = tokio::task::spawn_blocking(move || {
-        let mut usernames = HashSet::new();
-        for biz_path in biz_paths2 {
-            let conn = Connection::open(&biz_path)?;
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT user_name FROM Name2Id \
-                 WHERE user_name IS NOT NULL AND user_name != ''",
-            )?;
-            let rows: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-            usernames.extend(rows);
-        }
-        Ok::<_, anyhow::Error>(usernames)
-    })
-    .await??;
+    let (biz_usernames, md5_to_uname) = biz_username_index(biz_paths.clone()).await?;
 
-    // 构建 md5(username) -> username 映射
-    let md5_to_uname: HashMap<String, String> = biz_usernames
-        .iter()
-        .map(|u| (format!("{:x}", md5::compute(u.as_bytes())), u.clone()))
-        .collect();
-
-    // 2. 如果 指定了 --account，找到匹配的 username 列表
+    // 如果指定了 --account，找到匹配的 username 列表
     let account_low = account.as_deref().map(|s| s.to_lowercase());
     let mut target_usernames: Option<Vec<String>> = account_low.as_ref().map(|low| {
         biz_usernames
@@ -4994,7 +4965,6 @@ pub async fn q_biz_articles(
                 .collect(),
             None => unread_set.iter().cloned().collect(),
         });
-        // 交集为空 → 提前返回
         if target_usernames
             .as_ref()
             .map(|v| v.is_empty())
@@ -5004,10 +4974,6 @@ pub async fn q_biz_articles(
         }
     }
 
-    // 3. 进行数据库查询
-    let biz_paths3 = biz_paths;
-    let since2 = since;
-    let until2 = until;
     let target_hashes: Option<Vec<String>> = target_usernames.as_ref().map(|unames| {
         unames
             .iter()
@@ -5015,11 +4981,281 @@ pub async fn q_biz_articles(
             .collect()
     });
 
-    let rows: Vec<(String, i64, i64, Vec<u8>, i64)> = tokio::task::spawn_blocking(move || {
-        let re = regex::Regex::new(r"^Msg_[0-9a-f]{32}$").unwrap();
-        let mut all_rows: Vec<(String, i64, i64, Vec<u8>, i64)> = Vec::new();
+    let rows = biz_scan_rows(
+        biz_paths,
+        md5_to_uname,
+        target_hashes,
+        since,
+        until,
+        None,
+        None,
+        None,
+    )
+    .await?;
 
-        for biz_path in biz_paths3 {
+    let mut articles: Vec<BizArticle> = biz_parse_rows(rows)
+        .into_iter()
+        .flat_map(|(_, _, items)| items)
+        .collect();
+
+    // 按 pub_time DESC 排序
+    articles.sort_by_key(|a| std::cmp::Reverse(a.pub_time));
+
+    // --unread 语义 A：每个公众号只保留最新 1 篇（已按 pub_time 排序，取首条即可）
+    if unread {
+        let mut seen = HashSet::<String>::new();
+        articles.retain(|a| seen.insert(a.account_username.clone()));
+    }
+
+    articles.truncate(limit);
+
+    let results: Vec<Value> = articles.iter().map(|a| biz_article_value(a, names)).collect();
+    Ok(json!({ "count": results.len(), "articles": results }))
+}
+
+/// 增量查询公众号文章推送（供 `wx watch` 转发用）。
+///
+/// 语义对齐 `q_new_messages`：按 `state`（username -> 已处理到的最新 recv_time）
+/// 只返回**新**推送展开的文章，并回传 `new_state` 供下次使用。
+///
+/// 水位用「接收时间 recv_time」而非文章 pub_time：同一条推送里的多篇文章共享
+/// recv_time，一次推进即可整体去重，且不受文章发布时间乱序影响。
+///
+/// `state = None` 表示首次建立 baseline：返回空消息 + 每个公众号当前的
+/// MAX(recv_time)，把水位定位到最新，避免把历史推送刷出去。
+///
+/// 关键正确性：某公众号本轮若超过 `limit` 条待发，只发最早的 `limit` 条、
+/// **不推进**该公众号水位（保留旧值），下一轮从更早的继续，直到一次能取完才推进。
+/// 这样既不丢消息，也不会因为取最新 N 条而永远跳过中间的推送。返回集可能重复
+/// 几条，但 `wx watch` 的转发器按 `(username, local_id)` 去重，不会真的重复发送。
+pub async fn q_biz_new_messages(
+    db: &DbCache,
+    names: &Names,
+    state: Option<HashMap<String, i64>>,
+    limit: usize,
+) -> Result<Value> {
+    let biz_paths = biz_shard_paths(db, names).await?;
+    if biz_paths.is_empty() {
+        // 没有 biz 分片（没有公众号 / 缺 key）→ 空结果，不报错
+        return Ok(json!({
+            "count": 0,
+            "messages": [],
+            "new_state": state.unwrap_or_default(),
+        }));
+    }
+
+    let (_usernames, md5_to_uname) = biz_username_index(biz_paths.clone()).await?;
+
+    // ── baseline：state=None 时建立初始水位，只保存不推送 ──────────────────
+    //
+    // baseline 用「每个公众号在全部推送里的 MAX(recv_time)」作为起点（而非仅本轮
+    // 扫描样本），这样即便单个公众号的推送远超 limit 也能一次定位到最新，不会在
+    // 后续轮次把早已存在的历史推送当成「新」的刷出去。
+    if state.is_none() {
+        let baseline = biz_baseline(biz_paths, md5_to_uname).await?;
+        return Ok(json!({ "count": 0, "messages": [], "new_state": baseline }));
+    }
+
+    let mut state = state.unwrap_or_default();
+
+    // 增量扫描时每公众号多取一条，用来判断是否还有未取完的推送（> limit 即被截断）
+    let fetch_cap = limit.saturating_add(1);
+    let restrict: HashSet<String> = state.keys().cloned().collect();
+    let rows = biz_scan_rows(
+        biz_paths,
+        md5_to_uname,
+        None,
+        None,
+        None,
+        Some(state.clone()),
+        Some(restrict),
+        Some(fetch_cap),
+    )
+    .await?;
+
+    // 按公众号分组：升序扫描（见 biz_scan_rows 的 ASC），这里仍显式排序保证时序
+    let mut per_account: HashMap<String, Vec<(i64, Vec<BizArticle>)>> = HashMap::new();
+    for (username, recv_time, items) in biz_parse_rows(rows) {
+        per_account
+            .entry(username)
+            .or_default()
+            .push((recv_time, items));
+    }
+
+    let mut emitted: Vec<(i64, Value)> = Vec::new();
+    for (username, mut pushes) in per_account {
+        // 最早在前：每轮先发最老的，保证截断时下一轮从更老的继续
+        pushes.sort_by_key(|(recv_time, _)| *recv_time);
+        let recv_times: Vec<i64> = pushes.iter().map(|(t, _)| *t).collect();
+        let prev = state.get(&username).copied();
+        let (take, new_wm) = biz_account_batch(&recv_times, limit, prev);
+        for (recv_time, items) in pushes.iter().take(take) {
+            for a in items {
+                emitted.push((*recv_time, biz_forward_message(a, names)));
+            }
+        }
+        // 水位推进到「本轮已发出的最新一条」。乐观推进：发送失败时由 `wx watch`
+        // 回退水位重试。取 max(旧, 已发出最新) 保证单调；截断时下一轮继续取更老的未发项。
+        if let Some(wm) = new_wm {
+            state.insert(username.clone(), wm);
+        }
+    }
+
+    // 全局按 recv_time 升序输出（早的在前），同一会话的 Telegram 顺序也更自然
+    emitted.sort_by_key(|(recv_time, _)| *recv_time);
+    let messages: Vec<Value> = emitted.into_iter().map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "count": messages.len(),
+        "messages": messages,
+        "new_state": state,
+    }))
+}
+
+/// 决定单个公众号本轮发多少条、水位推进到哪。
+///
+/// `recv_times_asc` 是**升序**排列的待发推送 recv_time（仅 recv_time）。
+/// 返回 `(take, new_watermark)`：
+/// - `take`：本轮发出的最老 `take` 条（`limit` 截断）
+/// - `new_watermark`：新的水位 = max(旧水位, 本轮已发出最新)。不会因为没有任何
+///   可发的而变 `None`（`None` 只在 `recv_times_asc` 为空且无旧值时出现）。
+fn biz_account_batch(
+    recv_times_asc: &[i64],
+    limit: usize,
+    prev: Option<i64>,
+) -> (usize, Option<i64>) {
+    let take = recv_times_asc.len().min(limit);
+    let emitted_latest = if take == 0 { None } else { Some(recv_times_asc[take - 1]) };
+    let new_wm = match (prev, emitted_latest) {
+        (Some(p), Some(e)) => Some(p.max(e)),
+        (None, Some(e)) => Some(e),
+        (p, None) => p,
+    };
+    (take, new_wm)
+}
+
+/// 收集所有可用的 biz shard 解密路径。
+async fn biz_shard_paths(db: &DbCache, names: &Names) -> Result<Vec<std::path::PathBuf>> {
+    let mut biz_paths = Vec::new();
+    for rel_key in &names.biz_msg_db_keys {
+        if let Some(path) = db.get(rel_key).await? {
+            biz_paths.push(path);
+        }
+    }
+    Ok(biz_paths)
+}
+
+/// 建立公众号增量 baseline：每个公众号在全部推送里的 MAX(recv_time)。
+///
+/// 只取 recv_time，不解析 XML（省事且足够）；用于首次启动时把水位直接定位到
+/// 「当前最新」，从而不把历史推送当成新推送刷出去。
+async fn biz_baseline(
+    biz_paths: Vec<std::path::PathBuf>,
+    md5_to_uname: HashMap<String, String>,
+) -> Result<HashMap<String, i64>> {
+    tokio::task::spawn_blocking(move || {
+        let re = regex::Regex::new(r"^Msg_[0-9a-f]{32}$").unwrap();
+        let mut out: HashMap<String, i64> = HashMap::new();
+
+        for biz_path in biz_paths {
+            let conn = Connection::open(&biz_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
+            )?;
+            let table_names: Vec<String> = stmt
+                .query_map([], |row| row.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+
+            for tname in &table_names {
+                if !re.is_match(tname) {
+                    continue;
+                }
+                let hash = &tname[4..];
+                let Some(username) = md5_to_uname.get(hash).cloned() else {
+                    continue;
+                };
+                let max_ts: Option<i64> = conn
+                    .query_row(
+                        &format!(
+                            "SELECT MAX(create_time) FROM [{}] WHERE (local_type & 4294967295) = 49",
+                            tname
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                if let Some(ts) = max_ts {
+                    let e = out.entry(username).or_insert(ts);
+                    if ts > *e {
+                        *e = ts;
+                    }
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(out)
+    })
+    .await?
+}
+
+/// 从全部 biz shard 的 Name2Id 收集公众号 username，并构建 md5(username)->username 映射。
+async fn biz_username_index(
+    biz_paths: Vec<std::path::PathBuf>,
+) -> Result<(HashSet<String>, HashMap<String, String>)> {
+    let usernames: HashSet<String> = tokio::task::spawn_blocking(move || {
+        let mut usernames = HashSet::new();
+        for biz_path in biz_paths {
+            let conn = Connection::open(&biz_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT user_name FROM Name2Id \
+                 WHERE user_name IS NOT NULL AND user_name != ''",
+            )?;
+            let rows: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            usernames.extend(rows);
+        }
+        Ok::<_, anyhow::Error>(usernames)
+    })
+    .await??;
+
+    let md5_to_uname: HashMap<String, String> = usernames
+        .iter()
+        .map(|u| (format!("{:x}", md5::compute(u.as_bytes())), u.clone()))
+        .collect();
+    Ok((usernames, md5_to_uname))
+}
+
+/// 一条 biz 推送消息扫描后、尚未解压解析的原始行。
+struct BizRawRow {
+    username: String,
+    recv_time: i64,
+    ct: i64,
+    content: Vec<u8>,
+}
+
+/// 扫描 biz shard 的 Msg_<md5> 表，按 account / 时间窗 / per-账号水位过滤，返回原始行。
+///
+/// - `target_hashes`：限定只查这些 md5 表（None = 全部）
+/// - `since` / `until`：按 create_time 的全局时间窗
+/// - `watermark`：per-username 增量水位，仅取 `create_time > watermark[username]` 的行
+async fn biz_scan_rows(
+    biz_paths: Vec<std::path::PathBuf>,
+    md5_to_uname: HashMap<String, String>,
+    target_hashes: Option<Vec<String>>,
+    since: Option<i64>,
+    until: Option<i64>,
+    watermark: Option<HashMap<String, i64>>,
+    restrict_to: Option<HashSet<String>>,
+    cap: Option<usize>,
+) -> Result<Vec<BizRawRow>> {
+    tokio::task::spawn_blocking(move || {
+        let re = regex::Regex::new(r"^Msg_[0-9a-f]{32}$").unwrap();
+        let mut all_rows: Vec<BizRawRow> = Vec::new();
+
+        for biz_path in biz_paths {
             let conn = Connection::open(&biz_path)?;
             let mut stmt = conn.prepare(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
@@ -5035,7 +5271,6 @@ pub async fn q_biz_articles(
                 }
                 let hash = &tname[4..];
 
-                // account 过滤
                 if let Some(ref hashes) = target_hashes {
                     if !hashes.iter().any(|h| h == hash) {
                         continue;
@@ -5044,39 +5279,51 @@ pub async fn q_biz_articles(
 
                 let username = md5_to_uname.get(hash).cloned().unwrap_or_default();
 
-                // 构建过滤条件
-                let mut clauses: Vec<String> = Vec::new();
+                // 只扫感兴趣的公众号（增量模式下即 state 里已有的那些）
+                if let Some(ref allow) = restrict_to {
+                    if !allow.contains(&username) {
+                        continue;
+                    }
+                }
+
+                let mut clauses: Vec<String> = vec!["(local_type & 4294967295) = 49".to_string()];
                 let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-                // local_type & 0xFFFFFFFF = 49 是 appmsg（公众号文章）
-                clauses.push("(local_type & 4294967295) = 49".to_string());
-                if let Some(s) = since2 {
+                if let Some(s) = since {
                     clauses.push("create_time >= ?".to_string());
                     params.push(Box::new(s));
                 }
-                if let Some(u) = until2 {
+                if let Some(u) = until {
                     clauses.push("create_time <= ?".to_string());
                     params.push(Box::new(u));
                 }
+                if let Some(wm) = watermark.as_ref().and_then(|m| m.get(&username)).copied() {
+                    clauses.push("create_time > ?".to_string());
+                    params.push(Box::new(wm));
+                }
                 let where_clause = format!("WHERE {}", clauses.join(" AND "));
 
-                let sql = format!(
+                // 升序：增量模式下每轮先处理最老的未读推送，避免「取最新 N 条」
+                // 导致中间的推送被永久跳过（配合 per-account LIMIT cap）。
+                let mut sql = format!(
                     "SELECT create_time, WCDB_CT_message_content, message_content \
-                     FROM [{}] {} ORDER BY create_time DESC",
+                     FROM [{}] {} ORDER BY create_time ASC",
                     tname, where_clause
                 );
+                if let Some(c) = cap {
+                    sql.push_str(&format!(" LIMIT {}", c as i64));
+                }
 
                 let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                     params.iter().map(|p| p.as_ref()).collect();
                 if let Ok(mut inner_stmt) = conn.prepare(&sql) {
-                    let msg_rows: Vec<_> = inner_stmt
+                    let msg_rows: Vec<BizRawRow> = inner_stmt
                         .query_map(params_ref.as_slice(), |row| {
-                            Ok((
-                                username.clone(),
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1).unwrap_or(0),
-                                get_content_bytes(row, 2),
-                                0i64,
-                            ))
+                            Ok(BizRawRow {
+                                username: username.clone(),
+                                recv_time: row.get::<_, i64>(0)?,
+                                ct: row.get::<_, i64>(1).unwrap_or(0),
+                                content: get_content_bytes(row, 2),
+                            })
                         })
                         .map(|it| it.filter_map(|r| r.ok()).collect())
                         .unwrap_or_default();
@@ -5086,50 +5333,85 @@ pub async fn q_biz_articles(
         }
         Ok::<_, anyhow::Error>(all_rows)
     })
-    .await??;
+    .await?
+}
 
-    // 4. 解压并解析 XML
-    let mut articles: Vec<BizArticle> = Vec::new();
-    for (username, recv_time, ct, content_bytes, _) in rows {
-        let content = decompress_message(&content_bytes, ct);
-        if content.is_empty() {
-            continue;
-        }
-        let items = parse_biz_xml_items(recv_time, &username, &content);
-        articles.extend(items);
+/// 解压并解析原始行为 `(账号, recv_time, 文章列表)`。
+///
+/// 即使解析不出文章（例如非文章的 appmsg，如支付/系统条目）也保留该行，
+/// 以便水位能正常推进，不会卡在一条无文章推送上来回重扫。
+fn biz_parse_rows(rows: Vec<BizRawRow>) -> Vec<(String, i64, Vec<BizArticle>)> {
+    let mut out = Vec::new();
+    for row in rows {
+        let content = decompress_message(&row.content, row.ct);
+        let items = if content.is_empty() {
+            Vec::new()
+        } else {
+            parse_biz_xml_items(row.recv_time, &row.username, &content)
+        };
+        out.push((row.username, row.recv_time, items));
     }
+    out
+}
 
-    // 5. 按 pub_time DESC 排序
-    articles.sort_by_key(|a| std::cmp::Reverse(a.pub_time));
+/// 单篇文章 → `biz-articles` 输出条目。
+fn biz_article_value(a: &BizArticle, names: &Names) -> Value {
+    let account_display = names.display(&a.account_username);
+    json!({
+        "time": fmt_time(a.pub_time, "%Y-%m-%d %H:%M"),
+        "timestamp": a.pub_time,
+        "recv_time": a.recv_time,
+        "recv_time_str": fmt_time(a.recv_time, "%Y-%m-%d %H:%M"),
+        "account": account_display,
+        "account_username": a.account_username,
+        "title": a.title,
+        "url": a.url,
+        "digest": a.digest,
+        "cover_url": a.cover,
+    })
+}
 
-    // --unread 语义 A：每个公众号只保留最新 1 篇（已按 pub_time 排序，取首条即可）
-    if unread {
-        let mut seen = std::collections::HashSet::<String>::new();
-        articles.retain(|a| seen.insert(a.account_username.clone()));
+/// 单篇文章 → `wx watch` 转发消息条目。
+///
+/// 复用普通消息的转发管线（白名单 / 后台线程 / 限流 / 纯文本发送）。关键是把
+/// `chat` 设成公众号显示名、`username` 设成公众号 username，`content` 拼成
+/// 「标题 + 摘要 + 链接」以便 `telegram::format_message` 直接渲染；不设 `type_code`
+/// 避免被误判成图片消息。
+fn biz_forward_message(a: &BizArticle, names: &Names) -> Value {
+    let account_display = names.display(&a.account_username);
+    let mut body = a.title.clone();
+    if !a.digest.is_empty() {
+        body.push('\n');
+        body.push_str(&a.digest);
     }
-
-    articles.truncate(limit);
-
-    let results: Vec<Value> = articles
-        .into_iter()
-        .map(|a| {
-            let account_display = names.display(&a.account_username);
-            json!({
-                "time": fmt_time(a.pub_time, "%Y-%m-%d %H:%M"),
-                "timestamp": a.pub_time,
-                "recv_time": a.recv_time,
-                "recv_time_str": fmt_time(a.recv_time, "%Y-%m-%d %H:%M"),
-                "account": account_display,
-                "account_username": a.account_username,
-                "title": a.title,
-                "url": a.url,
-                "digest": a.digest,
-                "cover_url": a.cover,
-            })
-        })
-        .collect();
-
-    Ok(json!({ "count": results.len(), "articles": results }))
+    if !a.url.is_empty() {
+        body.push('\n');
+        body.push_str(&a.url);
+    }
+    // 合成一个稳定的 local_id（FNV-1a over url/title）供转发器去重：
+    // 水位截断时会重发同一窗口，靠 (username, local_id) 在进程内避免重复推送。
+    // 该消息不带 type_code，所以不会被误当成图片消息去走附件提取。
+    let key = if a.url.is_empty() { &a.title } else { &a.url };
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    json!({
+        "chat_type": "official_account",
+        "is_group": false,
+        "account": account_display,
+        "chat": account_display,
+        "username": a.account_username,
+        "title": a.title,
+        "url": a.url,
+        "digest": a.digest,
+        "cover_url": a.cover,
+        "content": body,
+        "time": fmt_time(a.recv_time, "%Y-%m-%d %H:%M"),
+        "timestamp": a.recv_time,
+        "local_id": (h & 0x7fff_ffff_ffff_ffff) as i64,
+    })
 }
 
 // ─── 附件（当前先支持图片）查询与提取 ─────────────────────────────────
@@ -5508,6 +5790,262 @@ fn parse_attachment_kinds(
 #[cfg(test)]
 mod biz_tests {
     use super::*;
+
+    fn names_for(accounts: &[(&str, &str)]) -> Names {
+        let mut map = HashMap::new();
+        let mut md5_to_uname = HashMap::new();
+        for (u, d) in accounts {
+            map.insert(u.to_string(), d.to_string());
+            md5_to_uname.insert(format!("{:x}", md5::compute(u.as_bytes())), u.to_string());
+        }
+        Names {
+            map,
+            md5_to_uname,
+            msg_db_keys: Vec::new(),
+            biz_msg_db_keys: Vec::new(),
+            verify_flags: HashMap::new(),
+        }
+    }
+
+    fn article(account: &str, title: &str, url: &str, pub_time: i64, recv_time: i64) -> BizArticle {
+        BizArticle {
+            recv_time,
+            account_username: account.to_string(),
+            title: title.to_string(),
+            url: url.to_string(),
+            digest: format!("digest-{title}"),
+            cover: String::new(),
+            pub_time,
+        }
+    }
+
+    #[test]
+    fn biz_forward_message_renders_account_and_link() {
+        let names = names_for(&[("gh_demo", "示例公众号")]);
+        let a = article("gh_demo", "标题一", "https://mp.weixin.qq.com/s/x", 1_700_000_000, 1_700_000_100);
+        let m = biz_forward_message(&a, &names);
+
+        // 公众号转发复用普通转发管线：chat/username 关键
+        assert_eq!(m["chat"], "示例公众号");
+        assert_eq!(m["username"], "gh_demo");
+        assert_eq!(m["chat_type"], "official_account");
+        assert_eq!(m["is_group"], false);
+        // 正文含标题、摘要、链接
+        let content = m["content"].as_str().unwrap();
+        assert!(content.contains("标题一"));
+        assert!(content.contains("digest-标题一"));
+        assert!(content.contains("https://mp.weixin.qq.com/s/x"));
+        // 关键：不能带 type_code=3，否则会被当成图片消息去走附件提取
+        assert!(m.get("type_code").is_none());
+        // 有稳定 local_id 供去重
+        assert!(m.get("local_id").and_then(|v| v.as_i64()).is_some());
+    }
+
+    #[test]
+    fn biz_forward_local_id_is_stable_across_calls() {
+        // 水位截断会重发同一窗口，local_id 必须稳定，否则进程内去重失效 → 真重复发。
+        let names = names_for(&[("gh_demo", "示例公众号")]);
+        let a = article("gh_demo", "标题一", "https://mp.weixin.qq.com/s/x", 1_700_000_000, 1_700_000_100);
+        let id1 = biz_forward_message(&a, &names)["local_id"].as_i64().unwrap();
+        let id2 = biz_forward_message(&a, &names)["local_id"].as_i64().unwrap();
+        assert_eq!(id1, id2);
+        // 不同文章应得到不同 id
+        let b = article("gh_demo", "标题二", "https://mp.weixin.qq.com/s/y", 1_700_000_000, 1_700_000_100);
+        let id3 = biz_forward_message(&b, &names)["local_id"].as_i64().unwrap();
+        assert_ne!(id1, id3);
+    }
+
+    #[test]
+    fn biz_article_value_has_expected_fields() {
+        let names = names_for(&[("gh_demo", "示例公众号")]);
+        let a = article("gh_demo", "标题一", "https://mp.weixin.qq.com/s/x", 1_700_000_000, 1_700_000_100);
+        let v = biz_article_value(&a, &names);
+        assert_eq!(v["account"], "示例公众号");
+        assert_eq!(v["account_username"], "gh_demo");
+        assert_eq!(v["url"], "https://mp.weixin.qq.com/s/x");
+        assert_eq!(v["recv_time"], 1_700_000_100);
+    }
+
+    // ── biz_account_batch: 每账号每轮发多少 / 水位推进 ──────────────────────
+
+    /// 构造一条公众号推送的 XML（单图文）。
+    fn biz_push_xml(title: &str, url: &str, pub_time: i64) -> String {
+        format!(
+            "<msg><appmsg><mmreader><category><item>\
+             <title><![CDATA[{title}]]></title>\
+             <url><![CDATA[{url}]]></url>\
+             <digest><![CDATA[d-{title}]]></digest>\
+             <pub_time>{pub_time}</pub_time>\
+             </item></category></mmreader></appmsg></msg>"
+        )
+    }
+
+    /// 在临时目录造一个 biz_message_0.db：Name2Id + 一个公众号的 Msg_<md5> 表，
+    /// 插入若干条推送（create_time = recv_time，local_type=49）。
+    fn make_biz_db(dir: &std::path::Path, account: &str, pushes: &[(i64, &str)]) -> std::path::PathBuf {
+        let path = dir.join("biz_message_0.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Name2Id(user_name TEXT);
+             INSERT INTO Name2Id(user_name) VALUES ('gh_demo');",
+        )
+        .unwrap();
+        let table = format!("Msg_{:x}", md5::compute(account.as_bytes()));
+        conn.execute_batch(&format!(
+            "CREATE TABLE [{}] (local_id INTEGER, local_type INTEGER, create_time INTEGER, \
+             WCDB_CT_message_content INTEGER, message_content BLOB);",
+            table
+        ))
+        .unwrap();
+        for (i, (ts, title)) in pushes.iter().enumerate() {
+            let xml = biz_push_xml(title, &format!("https://mp.weixin.qq.com/s/{title}"), *ts);
+            conn.execute(
+                &format!(
+                    "INSERT INTO [{}] (local_id, local_type, create_time, \
+                     WCDB_CT_message_content, message_content) VALUES (?, 49, ?, 0, ?)",
+                    table
+                ),
+                rusqlite::params![i as i64 + 1, ts, xml.as_bytes()],
+            )
+            .unwrap();
+        }
+        path
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "wx-biz-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn scan_rows_filters_by_watermark_and_is_ascending() {
+        let dir = temp_dir("scan");
+        // 三条推送，recv_time 分别为 100/200/300
+        make_biz_db(&dir, "gh_demo", &[(100, "A"), (200, "B"), (300, "C")]);
+        let md5_map = HashMap::from([(
+            format!("{:x}", md5::compute(b"gh_demo")),
+            "gh_demo".to_string(),
+        )]);
+        let wm = HashMap::from([("gh_demo".to_string(), 100i64)]);
+        let restrict: HashSet<String> = wm.keys().cloned().collect();
+
+        // 水位 100 → 只应拿到 200 和 300，且按时间升序
+        let rows = biz_scan_rows(
+            vec![dir.join("biz_message_0.db")],
+            md5_map,
+            None,
+            None,
+            None,
+            Some(wm),
+            Some(restrict),
+            None,
+        )
+        .await
+        .unwrap();
+        let times: Vec<i64> = biz_parse_rows(rows).iter().map(|(_, t, _)| *t).collect();
+        assert_eq!(times, vec![200, 300], "应过滤 <= 水位且升序排列");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn baseline_takes_per_account_max_recv_time() {
+        let dir = temp_dir("baseline");
+        make_biz_db(&dir, "gh_demo", &[(100, "A"), (200, "B"), (300, "C")]);
+        let md5_map = HashMap::from([(
+            format!("{:x}", md5::compute(b"gh_demo")),
+            "gh_demo".to_string(),
+        )]);
+        let baseline = biz_baseline(vec![dir.join("biz_message_0.db")], md5_map)
+            .await
+            .unwrap();
+        assert_eq!(baseline.get("gh_demo").copied(), Some(300));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn scan_rows_cap_limits_per_account() {
+        let dir = temp_dir("cap");
+        // 5 条
+        make_biz_db(
+            &dir,
+            "gh_demo",
+            &[(10, "A"), (20, "B"), (30, "C"), (40, "D"), (50, "E")],
+        );
+        let md5_map = HashMap::from([(
+            format!("{:x}", md5::compute(b"gh_demo")),
+            "gh_demo".to_string(),
+        )]);
+        // 水位 0，cap=2 → 只取最老 2 条（升序 + LIMIT 2），即 10、20
+        let wm = HashMap::from([("gh_demo".to_string(), 0i64)]);
+        let restrict: HashSet<String> = wm.keys().cloned().collect();
+        let rows = biz_scan_rows(
+            vec![dir.join("biz_message_0.db")],
+            md5_map,
+            None,
+            None,
+            None,
+            Some(wm),
+            Some(restrict),
+            Some(2),
+        )
+        .await
+        .unwrap();
+        let times: Vec<i64> = biz_parse_rows(rows).iter().map(|(_, t, _)| *t).collect();
+        assert_eq!(times, vec![10, 20], "cap 应截断为最老 2 条");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn batch_emits_all_and_advances_to_latest_when_under_limit() {
+        let recv = [10, 20, 30];
+        let (take, wm) = biz_account_batch(&recv, 10, Some(0));
+        assert_eq!(take, 3);
+        assert_eq!(wm, Some(30));
+    }
+
+    #[test]
+    fn batch_truncates_to_oldest_limit_and_advances_partway() {
+        // 5 条待发、limit=2 → 先发最老 2 条，水位推进到第 2 条（20），
+        // 下一轮从 30 继续，不会跳过中间
+        let recv = [10, 20, 30, 40, 50];
+        let (take, wm) = biz_account_batch(&recv, 2, Some(0));
+        assert_eq!(take, 2);
+        assert_eq!(wm, Some(20));
+    }
+
+    #[test]
+    fn batch_watermark_monotonic_never_regresses() {
+        // 旧水位已经高于本轮发出的最新（理论不该发生，但要防回退）
+        let recv = [10, 20];
+        let (take, wm) = biz_account_batch(&recv, 10, Some(99));
+        assert_eq!(take, 2);
+        assert_eq!(wm, Some(99));
+    }
+
+    #[test]
+    fn batch_empty_with_prev_keeps_watermark() {
+        let recv: [i64; 0] = [];
+        let (take, wm) = biz_account_batch(&recv, 10, Some(42));
+        assert_eq!(take, 0);
+        assert_eq!(wm, Some(42));
+    }
+
+    #[test]
+    fn batch_first_run_no_prev_advances_to_emitted() {
+        let recv = [7];
+        let (take, wm) = biz_account_batch(&recv, 10, None);
+        assert_eq!(take, 1);
+        assert_eq!(wm, Some(7));
+    }
 
     #[test]
     fn extract_cdata_normal() {

@@ -412,6 +412,7 @@ mod tests {
             api_base: Some("https://example.test/".into()),
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         };
         let c = TelegramClient::new(&cfg).unwrap();
         // 基地址去掉了尾部斜杠，token 在路径里
@@ -427,6 +428,7 @@ mod tests {
             api_base: None,
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         };
         assert!(TelegramClient::new(&cfg).is_err());
     }
@@ -440,6 +442,7 @@ mod tests {
             api_base: None,
             message_thread_id: Some(0),
             disable_notification: false,
+            forward_biz_articles: false,
         };
         let c = TelegramClient::new(&cfg).unwrap();
         assert_eq!(c.thread_id, None);
@@ -515,6 +518,7 @@ mod tests {
             api_base: Some(api_base.to_string()),
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         };
         let mut c = TelegramClient::new(&cfg).unwrap();
         c.min_interval = Duration::ZERO; // 测试里不等 1s

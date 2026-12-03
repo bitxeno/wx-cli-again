@@ -147,6 +147,18 @@ pub enum Request {
         #[serde(default)]
         unread: bool,
     },
+    /// 增量查询公众号文章推送（biz_message_*.db 分片）。
+    ///
+    /// 与 `BizArticles` 的区别：按 `state`（username -> 已处理到的最新 recv_time）
+    /// 只返回**新**文章，并回传 `new_state`，语义与 `NewMessages` 对齐，
+    /// 供 `wx watch` 把公众号更新也转发到 Telegram。
+    BizNewMessages {
+        /// 上次检查时的 per-公众号水位（username -> recv_time）
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<HashMap<String, i64>>,
+        #[serde(default = "default_limit_200")]
+        limit: usize,
+    },
     /// 朋友圈全文搜索（匹配 contentDesc）
     SnsSearch {
         keyword: String,

@@ -38,6 +38,12 @@ pub struct TelegramConfig {
     /// 静默发送（对方收到但不响铃）。
     #[serde(default)]
     pub disable_notification: bool,
+    /// 是否同时转发公众号更新（`biz_message_*.db` 的推送文章）。
+    ///
+    /// 默认 `false`：公众号推送走的是独立的 biz 分片，不在普通会话消息流里，
+    /// 需要单独开启。开启后 `wx watch` 会把匹配白名单的公众号新文章推到 Telegram。
+    #[serde(default)]
+    pub forward_biz_articles: bool,
 }
 
 /// 默认 Bot API 基地址。
@@ -213,6 +219,7 @@ mod tests {
             api_base: None,
             message_thread_id: None,
             disable_notification: false,
+            forward_biz_articles: false,
         }
     }
 
@@ -266,6 +273,21 @@ mod tests {
         assert_eq!(c.api_base(), DEFAULT_API_BASE);
         assert_eq!(c.thread_id(), None);
         assert!(!c.disable_notification);
+        assert!(!c.forward_biz_articles, "公众号转发默认关闭");
+    }
+
+    #[test]
+    fn forward_biz_articles_defaults_off_and_can_enable() {
+        // 缺省关闭：不加 forward_biz_articles 时行为与原来完全一致
+        let off: TelegramConfig =
+            serde_json::from_value(json!({"bot_token":"1:a","chat_id":"2"})).unwrap();
+        assert!(!off.forward_biz_articles);
+        // 显式开启
+        let on: TelegramConfig = serde_json::from_value(
+            json!({"bot_token":"1:a","chat_id":"2","forward_biz_articles":true}),
+        )
+        .unwrap();
+        assert!(on.forward_biz_articles);
     }
 
     #[test]

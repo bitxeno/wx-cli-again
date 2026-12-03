@@ -254,6 +254,7 @@ wx watch                                         # 实时监听新消息（可�
 ```bash
 wx watch                          # 轮询新消息并打印，Ctrl+C 退出
 wx watch --interval 3000 -n 100   # 放慢轮询 / 每轮多取一些
+wx watch --biz-articles           # 同时监听公众号更新并转发
 wx watch --json                   # 输出 JSON，便于管道处理
 ```
 
@@ -269,7 +270,8 @@ wx watch --json                   # 输出 JSON，便于管道处理
     "bot_token": "123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     "chat_id": "-1001234567890",
     "chat_whitelist": ["wxid_example", "家人群"],
-    "disable_notification": false
+    "disable_notification": false,
+    "forward_biz_articles": false
   }
 }
 ```
@@ -282,6 +284,7 @@ wx watch --json                   # 输出 JSON，便于管道处理
 | `api_base` | 否 | 自建 Bot API server 地址，默认 `https://api.telegram.org` |
 | `message_thread_id` | 否 | 论坛话题 id |
 | `disable_notification` | 否 | 静默发送 |
+| `forward_biz_articles` | 否 | 同时转发公众号更新（见下）。默认 `false` |
 
 白名单每一项按 **username（如 `wxid_xxx` / `xxx@chatroom`）或显示名** 做**精确**匹配，大小写不敏感。不写白名单就全部转发。
 
@@ -307,6 +310,30 @@ wx watch --json                   # 输出 JSON，便于管道处理
 **限流宁可滞后也不丢**：同一目标会话的相邻两条至少间隔 1 秒，超出就等待。消息密集时会滞后，这是有意行为。触发 Telegram 429 时会按返回的 `retry_after` 等待后重试。
 
 > **隐私提示**：开启转发意味着你的微信消息会被发送到 Telegram 的服务器。请自行评估风险，并把 `bot_token` 当作密码保管（`config.json` 已在 `.gitignore` 中）。
+
+#### 转发公众号更新
+
+公众号推送文章存在**独立的** `biz_message_*.db` 分片里，不在普通会话消息流（`message_*.db`）中，所以默认的 `wx watch` 收不到、也不会转发它们。要把指定公众号的更新推到 Telegram：
+
+1. 打开开关：命令行加 `--biz-articles`，或在 `config.json` 的 `telegram` 段设 `"forward_biz_articles": true`。
+2. 用 `chat_whitelist` 限定公众号：按**公众号 username（`gh_*`）或显示名**精确匹配，例如 `"chat_whitelist": ["Datawhale", "gh_xxxx"]`。白名单为空时转发**所有**公众号的更新。
+
+开关打开后 `wx watch` 会额外轮询 `biz_message_*.db`（按这些分片自身的 mtime 门控，不影响原来的消息监听），每条新推送展开为一条消息：
+
+```text
+2026-11-30 12:30 [Datawhale]:
+标题一
+摘要……
+https://mp.weixin.qq.com/s/xxxx
+#微信 #Datawhale
+```
+
+- 多图文推送会**逐篇**转发（每篇一条），带各自的标题和链接。
+- 增量水位独立保存在 `~/.wx-cli/watch_state.json` 的 `biz` 域；首次启动会先建 baseline，不会把历史文章一次性刷出来。
+- 与普通消息一样是「至少一次」语义：发送失败会回退水位下轮重试，进程内按 `(公众号, 文章)` 去重。
+- **前置条件**：`all_keys.json` 里必须有 `message/biz_message_*.db` 的密钥；`wx doctor` 若提示缺这些分片密钥，先 `sudo wx key extract --hook-seconds 90`（等待期间在微信里点开对应公众号）。
+
+> 如果只想**查看**公众号文章而不转发，用 `wx biz-articles`（见下节）。
 
 ### 朋友圈（SNS）
 

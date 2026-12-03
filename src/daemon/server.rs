@@ -356,6 +356,12 @@ async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Na
                 Err(e) => Response::err(e.to_string()),
             }
         }
+        BizNewMessages { state, limit } => {
+            match query::q_biz_new_messages(db, &names_arc, state, limit).await {
+                Ok(v) => Response::ok(v),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
         Attachments {
             chat,
             kinds,

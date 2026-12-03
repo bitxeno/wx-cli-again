@@ -375,6 +375,9 @@ enum Commands {
         /// 每轮最多拉取条数
         #[arg(short = 'n', long, default_value = "50")]
         limit: usize,
+        /// 同时转发公众号更新（biz_message_*.db 的推送文章），需配置 telegram 段
+        #[arg(long)]
+        biz_articles: bool,
         #[arg(long)]
         json: bool,
     },
@@ -666,6 +669,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Watch {
             interval,
             limit,
+            biz_articles,
             json,
         } => watch::cmd_watch(
             interval,
@@ -675,6 +679,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 with_meta: false,
                 debug_source: false,
             },
+            biz_articles,
         ),
         Commands::Media { action } => match action {
             MediaAction::Voice {
