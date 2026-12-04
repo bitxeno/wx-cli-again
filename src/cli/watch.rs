@@ -367,41 +367,62 @@ fn send_one(
     let chat = msg.get("chat").and_then(|v| v.as_str()).unwrap_or("");
     let started = std::time::Instant::now();
 
-    if crate::telegram::is_image_message(msg) {
-        if let Some(loader) = load_image {
-            let t_img = std::time::Instant::now();
-            let loaded = loader(msg);
-            let img_ms = t_img.elapsed().as_millis();
+    // 这条消息要发的图片从哪来：
+    // - 普通图片消息：走本地 `.dat` 解码（loader）；
+    // - 公众号文章：没有本地 .dat，走文章自带的远程头图 `cover_url`。
+    // 两者都取不到就降级为纯文本。
+    let has_cover = msg
+        .get("cover_url")
+        .and_then(|v| v.as_str())
+        .map(|u| !u.is_empty())
+        .unwrap_or(false);
+    if crate::telegram::is_image_message(msg) || has_cover {
+        let t_img = std::time::Instant::now();
+        let loaded: Option<(Vec<u8>, String)> = if crate::telegram::is_image_message(msg) {
+            load_image.and_then(|loader| loader(msg))
+        } else {
+            let url = msg
+                .get("cover_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match crate::telegram::client::fetch_image(url) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("[telegram] {chat}: 头图下载失败: {e}；降级为文本");
+                    None
+                }
+            }
+        };
+        let img_ms = t_img.elapsed().as_millis();
 
-            match loaded {
-                Some((data, filename)) => {
-                    eprintln!(
-                        "[telegram] {chat}: 取图 {} KB 用时 {}ms",
-                        data.len() / 1024,
-                        img_ms
-                    );
-                    let t_up = std::time::Instant::now();
-                    match sender.send_photo(&data, &filename, Some(&caption)) {
-                        Ok(()) => {
-                            eprintln!(
-                                "[telegram] {chat}: 图片上传成功，用时 {}ms（总计 {}ms）",
-                                t_up.elapsed().as_millis(),
-                                started.elapsed().as_millis()
-                            );
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            // 图片发不出去就降级为文本：用户至少能看到"[图片]"占位
-                            eprintln!(
-                                "[telegram] {chat}: 图片上传失败（{}ms）: {e}；降级为文本",
-                                t_up.elapsed().as_millis()
-                            );
-                        }
+        match loaded {
+            Some((data, filename)) => {
+                eprintln!(
+                    "[telegram] {chat}: 取图 {} KB 用时 {}ms",
+                    data.len() / 1024,
+                    img_ms
+                );
+                let t_up = std::time::Instant::now();
+                match sender.send_photo(&data, &filename, Some(&caption)) {
+                    Ok(()) => {
+                        eprintln!(
+                            "[telegram] {chat}: 图片上传成功，用时 {}ms（总计 {}ms）",
+                            t_up.elapsed().as_millis(),
+                            started.elapsed().as_millis()
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        // 图片发不出去就降级为文本：用户至少能看到标题/链接
+                        eprintln!(
+                            "[telegram] {chat}: 图片上传失败（{}ms）: {e}；降级为文本",
+                            t_up.elapsed().as_millis()
+                        );
                     }
                 }
-                None => {
-                    eprintln!("[telegram] {chat}: 取图失败（{img_ms}ms），降级为文本");
-                }
+            }
+            None => {
+                eprintln!("[telegram] {chat}: 取图失败（{img_ms}ms），降级为文本");
             }
         }
         // 没有 loader（未接入图片提取）或取图/上传失败 → 落到文本
@@ -1555,6 +1576,161 @@ mod tests {
         assert!(text.contains("filename=\"photo.jpg\""), "应带文件名");
         assert!(text.contains("name=\"chat_id\""), "应含 chat_id");
         assert!(text.contains("-100"), "chat_id 值应正确");
+    }
+
+    /// 起一个同时扮演「Telegram Bot API」和「公众号封面图 CDN」的 mock。
+    ///
+    /// 会先把请求体按 Content-Length 读完再回包（否则 multipart 上传会被 RST，
+    /// ureq 报错 → 触发降级文本，测不到 sendPhoto）。路径：
+    /// - 含 `cover-ok`  → 返回一张 JPEG
+    /// - 含 `cover-bad` → 返回一段非图片（JSON），模拟封面拉不到可用图
+    /// - 其余（Bot API）→ 返回 ok
+    fn spawn_cover_and_bot_api(jpeg: Vec<u8>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log2 = log.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut path = String::new();
+                let mut want = 0usize;
+                let mut header_end = 0usize;
+                // 读满 headers + 按 Content-Length 读满 body
+                loop {
+                    match sock.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end == 0 {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = pos + 4;
+                                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                                    path = head
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .split_whitespace()
+                                        .nth(1)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    want = head
+                                        .to_lowercase()
+                                        .lines()
+                                        .find_map(|l| l.strip_prefix("content-length:"))
+                                        .and_then(|v| v.trim().parse().ok())
+                                        .unwrap_or(0);
+                                }
+                            }
+                            if header_end != 0 && buf.len() >= header_end + want {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                log2.lock().unwrap().push(path.clone());
+
+                let (ctype, body): (&str, Vec<u8>) = if path.contains("cover-ok") {
+                    ("image/jpeg", jpeg.clone())
+                } else if path.contains("cover-bad") {
+                    ("application/json", br#"{"ok":true,"result":{}}"#.to_vec())
+                } else {
+                    ("application/json", br#"{"ok":true,"result":{"message_id":1}}"#.to_vec())
+                };
+                let _ = sock.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = sock.write_all(&body);
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), log)
+    }
+
+    fn biz_cfg_for(base: &str) -> TelegramConfig {
+        TelegramConfig {
+            bot_token: "1:T".into(),
+            chat_id: "-100".into(),
+            chat_whitelist: vec![],
+            api_base: Some(base.to_string()),
+            message_thread_id: None,
+            disable_notification: false,
+            forward_biz_articles: true,
+            biz_account_whitelist: vec![],
+        }
+    }
+
+    #[test]
+    fn biz_article_with_cover_uploads_send_photo() {
+        // 公众号文章带头图 → 应下载 cover_url 并走 sendPhoto，成功就不再发纯文本
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
+        let (base, log) = spawn_cover_and_bot_api(jpeg);
+        let cfg = biz_cfg_for(&base);
+        let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
+        client.set_min_interval_for_test(std::time::Duration::ZERO);
+
+        let m = json!({
+            "username": "gh_demo", "chat": "示例公众号", "is_group": false,
+            "title": "标题一", "url": "https://mp.weixin.qq.com/s/x",
+            "cover_url": format!("{base}/cover-ok"),
+            "content": "标题一\nhttps://mp.weixin.qq.com/s/x",
+            "time": "t", "timestamp": 1_i64, "local_id": 1,
+        });
+        let mut seen = HashSet::new();
+        let out = forward_messages(&mut client, &cfg, &[m], &mut seen, None, true).unwrap();
+
+        let paths = log.lock().unwrap().clone();
+        assert!(paths.iter().any(|p| p.contains("cover-ok")), "应先下载封面: {paths:?}");
+        assert!(
+            paths.iter().any(|p| p.ends_with("/sendPhoto")),
+            "有封面应走 sendPhoto: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with("/sendMessage")),
+            "封面成功就不应再发纯文本: {paths:?}"
+        );
+        assert!(out.committed.contains("gh_demo"));
+        assert!(out.failed.is_empty());
+    }
+
+    #[test]
+    fn biz_article_cover_not_an_image_falls_back_to_text() {
+        // 封面拉回来不是可用图片（如 SVG/JSON）→ fetch_image 返回 None → 降级纯文本，仍算成功
+        let (base, log) = spawn_cover_and_bot_api(vec![0xFF, 0xD8, 0xFF, 0xE0]);
+        let cfg = biz_cfg_for(&base);
+        let mut client = crate::telegram::client::client_from_config(&cfg).unwrap();
+        client.set_min_interval_for_test(std::time::Duration::ZERO);
+
+        let m = json!({
+            "username": "gh_demo", "chat": "示例公众号", "is_group": false,
+            "title": "标题一", "url": "https://mp.weixin.qq.com/s/x",
+            "cover_url": format!("{base}/cover-bad"),
+            "content": "标题一", "time": "t", "timestamp": 1_i64, "local_id": 1,
+        });
+        let mut seen = HashSet::new();
+        let out = forward_messages(&mut client, &cfg, &[m], &mut seen, None, true).unwrap();
+
+        let paths = log.lock().unwrap().clone();
+        assert!(paths.iter().any(|p| p.contains("cover-bad")), "应尝试下载封面: {paths:?}");
+        assert!(
+            paths.iter().any(|p| p.ends_with("/sendMessage")),
+            "封面不可用应降级为纯文本: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with("/sendPhoto")),
+            "没有可用封面就不该发 sendPhoto: {paths:?}"
+        );
+        assert!(out.committed.contains("gh_demo"));
+        assert!(out.failed.is_empty());
     }
 
     #[test]

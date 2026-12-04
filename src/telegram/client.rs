@@ -22,6 +22,58 @@ pub const MAX_TEXT_CHARS: usize = 4096;
 /// `sendPhoto` 的图片大小上限（官方文档：at most 10 MB）。
 pub const MAX_PHOTO_BYTES: usize = 10 * 1024 * 1024;
 
+/// 下载一张远程图片（公众号封面图等），按 magic bytes 猜扩展名。
+///
+/// 只接受 http(s) 的 **JPEG / PNG / GIF / WebP**：Telegram 的 `sendPhoto` 不支持
+/// SVG 等矢量格式，猜不出格式的一律返回 `None`，由调用方降级为纯文本。
+/// 超过 `MAX_PHOTO_BYTES` 直接放弃（省得白下载再被 `send_photo` 拒）。
+pub fn fetch_image(url: &str) -> Result<(Vec<u8>, String), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("非 http(s) 图片地址".into());
+    }
+
+    // 跟随重定向；响应可能很大，先限到 16MB（超过 Telegram 上限的稍后会被拒）
+    let mut resp = ureq::get(url)
+        .call()
+        .map_err(|e| format!("下载失败: {e}"))?;
+
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(16 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("读取图片失败: {e}"))?;
+
+    if bytes.len() > MAX_PHOTO_BYTES {
+        return Err(format!("图片 {} 字节超过 10MB 上限", bytes.len()));
+    }
+
+    let ext = image_ext_from_magic(&bytes).ok_or_else(|| "无法识别的图片格式".to_string())?;
+    Ok((bytes, format!("cover.{ext}")))
+}
+
+/// 按文件头 magic bytes 猜图片扩展名；不支持的格式返回 `None`。
+fn image_ext_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
 /// `sendPhoto` 的 `caption` 上限（官方文档：0-1024 characters）。
 pub const MAX_CAPTION_CHARS: usize = 1024;
 
@@ -355,6 +407,37 @@ pub fn client_from_config(cfg: &TelegramConfig) -> Result<TelegramClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── 封面图格式识别 ───────────────────────────────────────────────────
+
+    #[test]
+    fn image_ext_detects_common_formats() {
+        assert_eq!(image_ext_from_magic(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), Some("jpg"));
+        assert_eq!(
+            image_ext_from_magic(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]),
+            Some("png")
+        );
+        assert_eq!(image_ext_from_magic(b"GIF89a...."), Some("gif"));
+        assert_eq!(
+            image_ext_from_magic(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some("webp")
+        );
+    }
+
+    #[test]
+    fn image_ext_rejects_non_image_and_svg() {
+        // SVG / HTML / 空数据都不是 sendPhoto 能接受的位图
+        assert_eq!(image_ext_from_magic(b"<svg xmlns=...>"), None);
+        assert_eq!(image_ext_from_magic(b"<html>"), None);
+        assert_eq!(image_ext_from_magic(&[]), None);
+    }
+
+    #[test]
+    fn fetch_image_rejects_non_http_scheme() {
+        assert!(fetch_image("weixin://x").is_err());
+        assert!(fetch_image("file:///etc/passwd").is_err());
+        assert!(fetch_image("").is_err());
+    }
 
     // ── 截断 ─────────────────────────────────────────────────────────────
 

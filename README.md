@@ -333,6 +333,7 @@ https://mp.weixin.qq.com/s/xxxx
 ```
 
 - 多图文推送会**逐篇**转发（每篇一条），带各自的标题和链接。
+- **头图（封面）会一起上传**：文章自带 `cover_url` 时，先下载封面再走 `sendPhoto`，账号/标题/摘要/链接作为 caption；下载失败、格式不受支持（SVG 等）或超过 10MB 时自动降级为纯文本，不影响送达。
 - 增量水位独立保存在 `~/.wx-cli/watch_state.json` 的 `biz` 域；首次启动会先建 baseline，不会把历史文章一次性刷出来。
 - 与普通消息一样是「至少一次」语义：发送失败会回退水位下轮重试，进程内按 `(公众号, 文章)` 去重。
 - **前置条件**：`all_keys.json` 里必须有 `message/biz_message_*.db` 的密钥；`wx doctor` 若提示缺这些分片密钥，先 `sudo wx key extract --hook-seconds 90`（等待期间在微信里点开对应公众号）。
