@@ -4832,8 +4832,14 @@ fn parse_biz_xml_items(recv_time: i64, account_username: &str, xml: &str) -> Vec
             search_from = abs_end;
             continue;
         }
-        let digest = extract_cdata(item_xml, "digest").unwrap_or_default();
-        let cover = extract_cdata(item_xml, "cover").unwrap_or_default();
+        // 摘要字段在不同推送里可能叫 digest，也可能是 summary（参见 biz_message 解析实践）
+        let digest = extract_cdata(item_xml, "digest")
+            .or_else(|| extract_cdata(item_xml, "summary"))
+            .unwrap_or_default();
+        // 封面：<item><cover>，CDATA 里的 &amp; 等实体要还原成可直接下载的 URL
+        let cover = extract_cdata(item_xml, "cover")
+            .map(|c| unescape_html(&c))
+            .unwrap_or_default();
         let pub_time = extract_xml_text(item_xml, "pub_time")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(recv_time);
@@ -6090,8 +6096,41 @@ mod biz_tests {
         assert_eq!(items[0].title, "Test Article Title");
         assert_eq!(items[0].url, "http://mp.weixin.qq.com/s?test=1");
         assert_eq!(items[0].digest, "Test Digest");
+        assert_eq!(items[0].cover, "https://example.com/cover.jpg");
         assert_eq!(items[0].pub_time, 1700000000);
         assert_eq!(items[0].account_username, "gh_test123");
+    }
+
+    #[test]
+    fn parse_biz_xml_items_cover_unescapes_ampersand() {
+        // 真实 biz_message 里 cover 是 CDATA，但 URL 内部常被转义成 &amp;
+        let xml = r#"<msg><appmsg><mmreader><category><item>
+            <title><![CDATA[T]]></title>
+            <url><![CDATA[https://mp.weixin.qq.com/s/a=1]]></url>
+            <cover><![CDATA[https://mmbiz.qpic.cn/x?wx_fmt=jpeg&amp;tp=webp&amp;wxfrom=5]]></cover>
+            <pub_time>1700000000</pub_time>
+        </item></category></mmreader></appmsg></msg>"#;
+        let items = parse_biz_xml_items(1, "gh", xml);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].cover,
+            "https://mmbiz.qpic.cn/x?wx_fmt=jpeg&tp=webp&wxfrom=5",
+            "cover 里的 &amp; 必须还原，否则下载 URL 会带 &amp; 而失效"
+        );
+    }
+
+    #[test]
+    fn parse_biz_xml_items_summary_fallback() {
+        // 部分推送摘要字段是 summary 而非 digest
+        let xml = r#"<msg><mmreader><category><item>
+            <title><![CDATA[T]]></title>
+            <url><![CDATA[https://mp.weixin.qq.com/s/a]]></url>
+            <summary><![CDATA[来自 summary 的摘要]]></summary>
+            <cover><![CDATA[https://mmbiz.qpic.cn/c.jpg]]></cover>
+        </item></category></mmreader></msg>"#;
+        let items = parse_biz_xml_items(1, "gh", xml);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].digest, "来自 summary 的摘要");
     }
 
     #[test]
@@ -6111,18 +6150,77 @@ mod biz_tests {
         <item>
             <title><![CDATA[Article 1]]></title>
             <url><![CDATA[http://mp.weixin.qq.com/s?a=1]]></url>
+            <cover><![CDATA[https://mmbiz.qpic.cn/cover1.jpg]]></cover>
             <pub_time>1700000010</pub_time>
         </item>
         <item>
             <title><![CDATA[Article 2]]></title>
             <url><![CDATA[http://mp.weixin.qq.com/s?a=2]]></url>
+            <cover><![CDATA[https://mmbiz.qpic.cn/cover2.jpg]]></cover>
             <pub_time>1700000020</pub_time>
         </item>
         </category></mmreader></msg>"#;
         let items = parse_biz_xml_items(1700000000, "gh_multi", xml);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "Article 1");
+        assert_eq!(items[0].cover, "https://mmbiz.qpic.cn/cover1.jpg");
         assert_eq!(items[1].title, "Article 2");
+        assert_eq!(items[1].cover, "https://mmbiz.qpic.cn/cover2.jpg");
+    }
+
+    #[test]
+    fn parse_biz_xml_items_realistic_full_document() {
+        // 贴近真实 biz_message 解压后的结构：外层 appmsg 也有 <title>/<des>/<thumburl>，
+        // mmreader/publisher/appinfo 等兄弟节点环绕。我们的子串扫描只应在 <item>..</item>
+        // 内取字段——不能被外层 title/des、也不能被兄弟 thumburl 串味。
+        let xml = r#"<msg>
+  <appmsg appid="" sdkver="0">
+    <title><![CDATA[外层标题（不应被取用）]]></title>
+    <des><![CDATA[外层摘要（不应被取用）]]></des>
+    <type>5</type>
+    <url><![CDATA[https://mp.weixin.qq.com/s/outer]]></url>
+    <mmreader>
+      <category type="20" count="2">
+        <item>
+          <title><![CDATA[第一篇]]></title>
+          <url><![CDATA[https://mp.weixin.qq.com/s/one]]></url>
+          <summary><![CDATA[第一篇摘要]]></summary>
+          <cover><![CDATA[https://mmbiz.qpic.cn/one.jpg?wx_fmt=jpeg&amp;wxfrom=5]]></cover>
+          <pub_time>1730000001</pub_time>
+        </item>
+        <item>
+          <title><![CDATA[第二篇]]></title>
+          <url><![CDATA[https://mp.weixin.qq.com/s/two]]></url>
+          <digest><![CDATA[第二篇摘要]]></digest>
+          <cover><![CDATA[https://mmbiz.qpic.cn/two.jpg]]></cover>
+          <pub_time>1730000002</pub_time>
+        </item>
+      </category>
+      <publisher>
+        <username><![CDATA[gh_demo]]></username>
+        <nickname><![CDATA[示例公众号]]></nickname>
+      </publisher>
+    </mmreader>
+    <thumburl><![CDATA[https://mmbiz.qpic.cn/thumb-not-cover.jpg]]></thumburl>
+  </appmsg>
+  <fromusername><![CDATA[gh_demo]]></fromusername>
+  <appinfo><appname><![CDATA[示例公众号]]></appname></appinfo>
+</msg>"#;
+        let items = parse_biz_xml_items(1730000000, "gh_demo", xml);
+        assert_eq!(items.len(), 2);
+
+        // 标题来自各自 <item>，不是外层 appmsg 的 title
+        assert_eq!(items[0].title, "第一篇");
+        assert_eq!(items[1].title, "第二篇");
+        // 摘要：第一篇只有 summary，第二篇用 digest
+        assert_eq!(items[0].digest, "第一篇摘要");
+        assert_eq!(items[1].digest, "第二篇摘要");
+        // 封面来自 item 的 <cover>，不是兄弟 <thumburl>；&amp; 已还原
+        assert_eq!(items[0].cover, "https://mmbiz.qpic.cn/one.jpg?wx_fmt=jpeg&wxfrom=5");
+        assert_eq!(items[1].cover, "https://mmbiz.qpic.cn/two.jpg");
+        // 时间来自 item
+        assert_eq!(items[0].pub_time, 1730000001);
+        assert_eq!(items[1].pub_time, 1730000002);
     }
 
     #[test]
