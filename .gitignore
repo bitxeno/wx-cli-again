@@ -28,3 +28,6 @@ __pycache__/
 Thumbs.db
 find_all_keys_macos
 .claude/worktrees/
+
+# local WeChat data fixture (do not commit)
+.tmp/
